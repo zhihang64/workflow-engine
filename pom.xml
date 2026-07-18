@@ -18,7 +18,7 @@
     <description>AI Agent Workflow Engine - 可视化 AI 工作流编排平台</description>
 
     <properties>
-        <java.version>25</java.version>
+        <java.version>21</java.version>
         <mybatis-plus.version>3.5.9</mybatis-plus.version>
     </properties>
 
@@ -62,13 +62,7 @@
             <optional>true</optional>
         </dependency>
 
-        <!-- DevTools（热重载） -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-devtools</artifactId>
-            <scope>runtime</scope>
-            <optional>true</optional>
-        </dependency>
+        <!-- DevTools 已移除（端口冲突问题，开发时手动重启即可） -->
 
         <!-- Jackson（JSON 序列化，已包含在 web starter 中，显式声明版本） -->
         <dependency>
