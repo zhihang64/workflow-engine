@@ -18,7 +18,7 @@
     <description>AI Agent Workflow Engine - 可视化 AI 工作流编排平台</description>
 
     <properties>
-        <java.version>21</java.version>
+        <java.version>25</java.version>
         <mybatis-plus.version>3.5.9</mybatis-plus.version>
     </properties>
 
