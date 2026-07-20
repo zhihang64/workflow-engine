@@ -1,5 +1,6 @@
 package com.workflow.engine.service.impl;
 
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.workflow.engine.mapper.WorkflowDefinitionMapper;
 import com.workflow.engine.mapper.WorkflowEdgeMapper;
 import com.workflow.engine.mapper.WorkflowNodeMapper;
@@ -170,4 +171,13 @@ public class WorkflowDefinitionServiceImpl implements WorkflowDefinitionService 
 
         return vo;
     }
+    @Override
+    @Transactional
+    public void updateName(Long id, String name) {
+        LambdaUpdateWrapper<WorkflowDefinition> wrapper = new LambdaUpdateWrapper<>();
+        wrapper.eq(WorkflowDefinition::getId, id)        // WHERE id = ?
+                .set(WorkflowDefinition::getName, name);   // SET name = ?
+        definitionMapper.update(null, wrapper);                  // 执行更新
+    }
+
 }

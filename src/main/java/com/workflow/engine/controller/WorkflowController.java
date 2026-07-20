@@ -64,6 +64,17 @@ public class WorkflowController {
         return ResponseEntity.ok(Map.of("code", 200, "message", "状态更新成功"));
     }
 
+
+
+    @PutMapping("/{id}/name")
+    public ResponseEntity<Map<String, Object>> updateName(
+            @PathVariable Long id,
+            @RequestBody Map<String, String> request) {
+        String name = request.get("name");
+        workflowService.updateName(id, name);
+        return ResponseEntity.ok(Map.of("code", 200, "message", "名称更新成功"));
+    }
+
     /**
      * 删除工作流
      * DELETE /api/workflows/{id}

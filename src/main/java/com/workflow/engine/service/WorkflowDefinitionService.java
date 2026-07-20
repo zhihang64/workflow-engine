@@ -30,6 +30,8 @@ public interface WorkflowDefinitionService {
      */
     void updateStatus(Long workflowId, String status);
 
+
+    void updateName(Long id, String name);
     /**
      * 删除工作流（级联删除节点和连线）
      */
