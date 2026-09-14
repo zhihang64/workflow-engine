@@ -15,6 +15,9 @@ target/
 .DS_Store
 Thumbs.db
 
+# Obsidian（文档目录防污染）
+.obsidian/
+
 # Env
 .env
 *.log
