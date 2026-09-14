@@ -14,11 +14,16 @@ spring:
     # 不写也能启动，属于"现在写上、以后省事"的配置。
 
 server:
-  port: 9090
+  port: 9190
   # 【监听端口】HTTP 服务对外暴露的端口。
   # 为什么不写 8080：本地 springboot-demo 已占用 8080，两个项目同时启动会端口冲突。
-  # 9090 与 docs/05-开发规范.md §3、docs/07-部署运维手册.md 的约定保持一致
-  # （启动命令：java -jar target/workflow-engine-0.1.0.jar --server.port=9090）。
+  # ⚠️ 2026-09-14 端口从 9090 改为 9190：Windows 会为 Hyper-V / WSL2 / Docker 在每次开机时
+  #   动态保留若干端口段（本机为 9018-9117，9090 正在其中），落在保留段内的端口任何程序都
+  #   绑不上，且报错文案是误导性的 "Port 9090 was already in use"（netstat 查不到占用者）。
+  #   9190 落在空闲区 9118-9217，可正常绑定。排查命令：
+  #     netsh interface ipv4 show excludedportrange protocol=tcp
+  # 端口与 docs/05-开发规范.md §5、docs/07-部署运维手册.md 的约定保持一致
+  # （启动命令：java -jar target/workflow-engine-0.1.0.jar --server.port=9190）。
 
 logging:
   level:
