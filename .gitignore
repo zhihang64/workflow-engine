@@ -1,27 +1,41 @@
-# Maven
+# ============================================================
+# workflow-engine .gitignore
+# 说明：Maven 标准模板 + 本项目附加规则（含 docs 防污染）
+# ============================================================
+
+# ---------- 构建产物 ----------
 target/
 *.jar
 *.war
+!**/src/main/**/target/
+!**/src/test/**/target/
 
-# IDE
+# ---------- Maven Wrapper ----------
+# wrapper jar 由 CI/本地首次执行 mvnw 时自动下载，不入库
+.mvn/wrapper/maven-wrapper.jar
+
+# ---------- IDE ----------
 .idea/
+*.iws
 *.iml
+*.ipr
 .vscode/
-.settings/
-.project
-.classpath
 
-# OS
+# ---------- OS ----------
 .DS_Store
 Thumbs.db
 
-# Obsidian（文档目录防污染）
+# ---------- Docs（防 Obsidian 配置污染 doc 目录）----------
 .obsidian/
 
-# Env
+# ---------- 本地配置与密钥（严禁入库）----------
 .env
 *.log
 
-# Temp
+# ---------- 临时文件 ----------
 *.tmp
 *.bak
+*.orig
+
+# ---------- Spring Initializr 模板产物（无用说明文件）----------
+HELP.md

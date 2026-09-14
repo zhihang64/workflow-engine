@@ -1,3 +1,33 @@
+# ============================================================
+# workflow-engine 应用配置
+# 阶段：M0（骨架）—— 只保证干净启动；数据源/Redis 等业务配置随 M1 的依赖一起加
+# 规范依据：docs/05-开发规范.md §3（统一使用 application.yml）
+# ============================================================
+
 spring:
   application:
     name: workflow-engine
+    # 【应用名】Spring 容器的身份标识。
+    # 作用：
+    #   1) 日志开头会带这个名字，多服务混在一台机器上看日志时一眼分清来源
+    #   2) 将来接 Actuator / 注册中心时作为实例名
+    # 不写也能启动，属于"现在写上、以后省事"的配置。
+
+server:
+  port: 9090
+  # 【监听端口】HTTP 服务对外暴露的端口。
+  # 为什么不写 8080：本地 springboot-demo 已占用 8080，两个项目同时启动会端口冲突。
+  # 9090 与 docs/05-开发规范.md §3、docs/07-部署运维手册.md 的约定保持一致
+  # （启动命令：java -jar target/workflow-engine-0.1.0.jar --server.port=9090）。
+
+logging:
+  level:
+    com.workflow.engine: DEBUG
+    # 【日志级别】只把本项目的包调到 DEBUG，其他依赖（Spring / MyBatis）保持默认 INFO。
+    # 为什么精确到包名，而不是写 logging.level.root: DEBUG：
+    #   全局 DEBUG 会把 Spring 内部日志刷满控制台，真正的引擎日志会被淹没。
+    # M1 起这些内容会打在 DEBUG 级别，是排查"某节点为什么没执行"的第一手信息：
+    #   · DAG 拓扑排序的入度计算与分层结果
+    #   · 每个节点的状态流转（PENDING → RUNNING → SUCCESS / FAILED）
+    #   · 线程池的任务分配与并行批次
+    # 说明：级别值大小写不敏感，DEBUG / debug 等价。
