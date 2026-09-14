@@ -80,11 +80,11 @@ stateDiagram-v2
 
 **节点级状态**：`PENDING → RUNNING → SUCCESS | FAILED | SKIPPED | CANCELLED`
 
-| 跃迁 | 合法性规则 |
-|---|---|
+| 跃迁                            | 合法性规则                                                         |
+|---------------------------------|--------------------------------------------------------------------|
 | SUCCESS/FAILED/CANCELLED → 任意 | ❌ 终态不可变（stateMachine 抛 `IllegalStateTransitionException`） |
-| PENDING → SKIPPED | ✅ 条件分支未走的路径 |
-| RUNNING → RUNNING | ❌ 幂等防重（乐观锁版本号，见 §2.6） |
+| PENDING → SKIPPED               | ✅ 条件分支未走的路径                                              |
+| RUNNING → RUNNING               | ❌ 幂等防重（乐观锁版本号，见 §2.6）                               |
 
 ### 1.3 调度主循环（伪代码）
 
@@ -111,7 +111,8 @@ runNode(node, ctx):
         最终失败 → transfer(FAILED), throw NodeExecutionException
 ```
 
-**拓扑分层算法**（现有 TopologicalSort 的升级版）：Kahn 每轮取**全部**入度为 0 的节点作为一层，输出 `List<List<String>>`；层与层之间串行、层内并行。
+**拓扑分层算法**（现有 TopologicalSort 的升级版）：Kahn 每轮取 **全部**入度为 0 的节点作为一层，输出 `List<List<String>>`
+；层与层之间串行、层内并行。
 
 ---
 
@@ -130,13 +131,13 @@ erDiagram
 
 ### 2.2 表清单（已落地，与 schema.sql 一致）
 
-| 表 | 职责 | 关键约束 |
-|---|---|---|
-| workflow_definitions | 工作流元数据 + 状态机 | `idx_status` 支撑列表过滤 |
-| workflow_nodes | 节点定义 + config(JSON) + 画布坐标 | `uk_workflow_node_key(workflow_id, node_key)` 保证节点键唯一 |
-| workflow_edges | 连线 + 条件端口 | 外键级联删除 |
-| workflow_executions | 执行实例 | `idx_workflow_id`, `idx_status` |
-| node_executions | 节点执行明细（追加型） | `idx_execution_id` |
+| 表                   | 职责                               | 关键约束                                                     |
+|----------------------|------------------------------------|--------------------------------------------------------------|
+| workflow_definitions | 工作流元数据 + 状态机              | `idx_status` 支撑列表过滤                                    |
+| workflow_nodes       | 节点定义 + config(JSON) + 画布坐标 | `uk_workflow_node_key(workflow_id, node_key)` 保证节点键唯一 |
+| workflow_edges       | 连线 + 条件端口                    | 外键级联删除                                                 |
+| workflow_executions  | 执行实例                           | `idx_workflow_id`, `idx_status`                              |
+| node_executions      | 节点执行明细（追加型）             | `idx_execution_id`                                           |
 
 ### 2.3 已有字段补充建议（v1.0 开发中落地）
 
@@ -170,11 +171,11 @@ ALTER TABLE node_executions
 
 ### 2.5 索引与查询路径对照
 
-| 高频查询 | 命中索引 |
-|---|---|
-| 执行详情页按 execution_id 查节点记录 | `idx_execution_id` |
-| 列表页按 workflow_id 查执行历史 | `idx_workflow_id` |
-| 发布校验读全图 | `uk_workflow_node_key` + `idx_workflow_id` 各一次 |
+| 高频查询                             | 命中索引                                          |
+|--------------------------------------|---------------------------------------------------|
+| 执行详情页按 execution_id 查节点记录 | `idx_execution_id`                                |
+| 列表页按 workflow_id 查执行历史      | `idx_workflow_id`                                 |
+| 发布校验读全图                       | `uk_workflow_node_key` + `idx_workflow_id` 各一次 |
 
 ### 2.6 并发一致性
 
@@ -203,7 +204,8 @@ ALTER TABLE node_executions
 4. if 汇总节点数 < N: 抛 CyclicGraphException（FR-DEF-06）
 ```
 
-复杂度 O(V+E)。**条件分支处理**：CONDITION 求值后，只对被选中端口（source_port ∈ {true,false}）的出边递减入度；另一侧分支及其后裔若始终无法归零，统一标 SKIPPED（扫描剩余节点）。
+复杂度 O (V+E)。 **条件分支处理**：CONDITION 求值后，只对被选中端口（source_port ∈ {true,false}）的出边递减入度；另一侧分支及其后裔若始终无法归零，统一标
+SKIPPED（扫描剩余节点）。
 
 ### 3.2 变量插值（TemplateRenderer）
 
@@ -233,24 +235,24 @@ do:
 
 ### 4.1 定义管理（已实现）
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| POST | `/api/workflows` | 创建（事务） |
-| GET | `/api/workflows` | 列表 |
-| GET | `/api/workflows/{id}` | 详情（含节点+连线） |
-| PUT | `/api/workflows/{id}/status?status=` | 发布/归档（带 DAG 校验） |
-| PUT | `/api/workflows/{id}/name` | 改名 |
-| DELETE | `/api/workflows/{id}` | 删除（有执行记录时 409） |
+| 方法   | 路径                                 | 说明                     |
+|--------|--------------------------------------|--------------------------|
+| POST   | `/api/workflows`                     | 创建（事务）             |
+| GET    | `/api/workflows`                     | 列表                     |
+| GET    | `/api/workflows/{id}`                | 详情（含节点+连线）      |
+| PUT    | `/api/workflows/{id}/status?status=` | 发布/归档（带 DAG 校验） |
+| PUT    | `/api/workflows/{id}/name`           | 改名                     |
+| DELETE | `/api/workflows/{id}`                | 删除（有执行记录时 409） |
 
 ### 4.2 执行管理（待开发）
 
-| 方法 | 路径 | 请求体 | 响应 |
-|---|---|---|---|
-| POST | `/api/executions` | `{"workflowId":1,"input":{"query":"..."}}` | `{"executionId":1001}` |
-| GET | `/api/executions/{id}` | — | 执行详情+节点明细 |
-| GET | `/api/executions?workflowId=&page=&size=` | — | 执行历史（倒序） |
-| POST | `/api/executions/{id}/cancel` | — | 202 |
-| GET | `/api/executions/{id}/events`（SSE） | — | `text/event-stream` |
+| 方法 | 路径                                      | 请求体                                     | 响应                   |
+|------|-------------------------------------------|--------------------------------------------|------------------------|
+| POST | `/api/executions`                         | `{"workflowId":1,"input":{"query":"..."}}` | `{"executionId":1001}` |
+| GET  | `/api/executions/{id}`                    | —                                          | 执行详情+节点明细      |
+| GET  | `/api/executions?workflowId=&page=&size=` | —                                          | 执行历史（倒序）       |
+| POST | `/api/executions/{id}/cancel`             | —                                          | 202                    |
+| GET  | `/api/executions/{id}/events`（SSE）      | —                                          | `text/event-stream`    |
 
 ### 4.3 SSE 事件负载
 
@@ -266,25 +268,25 @@ do:
 
 ### 4.4 错误码表（节选）
 
-| code | HTTP | 场景 |
-|---|---|---|
-| 1001 | 400 | 参数校验失败 |
-| 1002 | 400 | DAG 校验失败（有环/多入口/不连通） |
-| 1003 | 404 | 工作流/执行不存在 |
-| 1004 | 409 | 非法状态跃迁 / 有执行记录的删除 |
-| 2001 | 500 | 引擎内部错误 |
-| 2002 | 504 | 节点超时（信息在执行详情中） |
+| code | HTTP | 场景                               |
+|------|------|------------------------------------|
+| 1001 | 400  | 参数校验失败                       |
+| 1002 | 400  | DAG 校验失败（有环/多入口/不连通） |
+| 1003 | 404  | 工作流/执行不存在                  |
+| 1004 | 409  | 非法状态跃迁 / 有执行记录的删除    |
+| 2001 | 500  | 引擎内部错误                       |
+| 2002 | 504  | 节点超时（信息在执行详情中）       |
 
 ---
 
 ## 5. 线程模型
 
-| 池 | 用途 | 参数（初值） |
-|---|---|---|
-| Tomcat 工作线程池 | HTTP 请求 | 默认 200 |
-| `engineExecutorPool` | 节点并行执行 | core=16, max=32, queue=0（SynchronousQueue），拒绝策略 CallerRuns |
-| `schedulerPool` | 调度主循环（每执行一个任务） | core=4 |
-| SSE 心跳 | 保活探测 | Spring `@Scheduled` 每 15s |
+| 池                   | 用途                         | 参数（初值）                                                      |
+|----------------------|------------------------------|-------------------------------------------------------------------|
+| Tomcat 工作线程池    | HTTP 请求                    | 默认 200                                                          |
+| `engineExecutorPool` | 节点并行执行                 | core=16, max=32, queue=0（SynchronousQueue），拒绝策略 CallerRuns |
+| `schedulerPool`      | 调度主循环（每执行一个任务） | core=4                                                            |
+| SSE 心跳             | 保活探测                     | Spring `@Scheduled` 每 15s                                        |
 
 **隔离原则**：LLM 慢调用只占用 `engineExecutorPool`，Web 请求响应永不排队在节点之后。
 
@@ -339,6 +341,6 @@ sequenceDiagram
 
 ## 变更记录
 
-| 版本 | 日期 | 变更内容 | 作者 |
-|---|---|---|---|
-| v1.0 | 2026-09-14 | 初版 | 周 |
+| 版本 | 日期       | 变更内容 | 作者 |
+|------|------------|----------|------|
+| v1.0 | 2026-09-14 | 初版     | 周   |
