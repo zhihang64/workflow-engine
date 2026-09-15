@@ -1,17 +1,66 @@
 # ============================================================
 # workflow-engine 应用配置
-# 阶段：M0（骨架）—— 只保证干净启动；数据源/Redis 等业务配置随 M1 的依赖一起加
+# 阶段：M1（数据层落地）—— 骨架配置 + 数据源 / MyBatis-Plus
 # 规范依据：docs/05-开发规范.md §3（统一使用 application.yml）
+# ============================================================
+#
+# ⚠️ YAML 最容易踩的坑：**冒号后面必须有空格**
+#    url: jdbc:...   ✅
+#    url:jdbc:...    ❌ 解析器会报 "could not find expected ':'"
+#    注意区分：分隔属性的冒号（后面跟空格）和 URL 内部的冒号（后面紧跟内容，不动）
 # ============================================================
 
 spring:
+  # 【应用名】Spring 容器的身份标识。
+  # 作用：
+  #   1) 日志开头会带这个名字，多服务混在一台机器上看日志时一眼分清来源
+  #   2) 将来接 Actuator / 注册中心时作为实例名
+  # 不写也能启动，属于"现在写上、以后省事"的配置。
   application:
     name: workflow-engine
-    # 【应用名】Spring 容器的身份标识。
-    # 作用：
-    #   1) 日志开头会带这个名字，多服务混在一台机器上看日志时一眼分清来源
-    #   2) 将来接 Actuator / 注册中心时作为实例名
-    # 不写也能启动，属于"现在写上、以后省事"的配置。
+
+  # 【数据源】HikariCP 连接池 + MySQL。
+  # 必填三项：url / username / password。
+  # driver-class-name 其实可以省略 —— Boot 会根据 url 的 "jdbc:mysql:" 前缀自动推断驱动，
+  # 写出来只是让读代码的人一眼看清用的是哪个驱动。
+  # 库与本项目的表结构见 src/main/resources/schema.sql。
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    # ── URL 参数逐个拆开 ──────────────────────────────────────────
+    # ? 之后的都是"连接参数"，用 & 分隔，顺序无关。
+    #   useUnicode=true & characterEncoding=utf8
+    #       客户端按 UTF-8 收发字符，防止中文变问号/乱码
+    #   serverTimezone=Asia/Shanghai
+    #       ⚠️ 告诉驱动"服务端时区是东八区"。不写的话，当 MySQL 服务端时区与 JVM 不一致时，
+    #       DATETIME 读出来会整体偏移 8 小时 —— 而且是"看起来正常但差了几个小时"的隐性 bug
+    #   useSSL=false
+    #       本地开发关掉 SSL 握手，免去证书配置（生产环境必须开 true）
+    #   allowPublicKeyRetrieval=true
+    #       ⚠️ 本项目【必需】，不是可选：MySQL 9.x 已移除 mysql_native_password 插件，
+    #       只能用 caching_sha2_password 认证，首次握手要向服务端索取公钥。
+    #       不给这个参数会直接报 "Public Key Retrieval is not allowed"
+    url: jdbc:mysql://localhost:3306/workflow_engine?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: root
+    # 【口令】用"环境变量占位符 + 默认值"的写法：`${DB_PASSWORD:1234}` 读作
+    #   "优先取环境变量 DB_PASSWORD；取不到就用冒号后面的 1234"。
+    # 为什么不直接写 1234（docs/05-开发规范.md §6 要求"无硬编码密钥/密码"）：
+    #   1) 本机开发零配置 —— 不设环境变量也能直接跑，新人 clone 下来就能启动
+    #   2) 上线时只注入 DB_PASSWORD 即可换口令，**不用改代码、口令也不进版本库**
+    # 注意冒号在这个语法里的作用是"默认值分隔符"，不是 YAML 的键值分隔符，所以前面不能加空格。
+    password: ${DB_PASSWORD:1234}
+    # 【连接池】Boot 默认自带 HikariCP，这一段是在调它的参数。
+    # ⚠️ 属性名是 hikari（不是 haikari）。写错了 Spring **不会报错**，只会静默忽略整段
+    #    配置、悄悄用默认值 —— 属于最难排查的一类问题（配置看起来写了，其实没生效）。
+    hikari:
+      # 连接池名字：出现慢 SQL / 连接泄漏时，日志里靠它定位是哪个池
+      pool-name: WfHikariPool
+      # 最大连接数。本机 MySQL 默认 max_connections=151，单机开发给 10 足够
+      maximum-pool-size: 10
+      # 最小空闲连接数：保持 2 条常驻，避免每次请求都重新握手建连
+      minimum-idle: 2
+      # 获取连接的最长等待时间（毫秒）。30000 = 30 秒拿不到连接就抛异常，
+      # 而不是无限期挂住 —— 快速失败比线程堆死更容易定位问题
+      connection-timeout: 30000
 
 server:
   port: 9190
@@ -36,3 +85,28 @@ logging:
     #   · 每个节点的状态流转（PENDING → RUNNING → SUCCESS / FAILED）
     #   · 线程池的任务分配与并行批次
     # 说明：级别值大小写不敏感，DEBUG / debug 等价。
+
+# ============================================================
+# MyBatis-Plus 配置
+# ⚠️ 前缀必须是 mybatis-plus，不是 mybatis！
+#    · mybatis.*        → 原生 MyBatis 的属性类，本项目没引那个 autoconfigure，写了**不生效**
+#    · mybatis-plus.*   → MyBatis-Plus 自己的属性类，本项目用这个
+#    两者长得像但互不相通，配错的表现是"配置写了却毫无反应"。
+# ============================================================
+mybatis-plus:
+  configuration:
+    # 【下划线转驼峰】数据库列 workflow_id → Java 属性 workflowId，自动映射，省去手写 @TableField。
+    # MyBatis-Plus 默认就是 true，显式写出来是"配置即文档"，让人一眼知道映射规则。
+    map-underscore-to-camel-case: true
+    # 【SQL 日志】把 MP 生成的原生 SQL + 参数打到控制台。
+    # 开发期强烈建议开着 —— 它是排查"为什么查不到数据"最快的手段（能直接看到 SQL 长什么样）。
+    # 上线前换成 org.apache.ibatis.logging.slf4j.Slf4jImpl 并交给 logging 配置控制，或直接删掉。
+    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+  global-config:
+    db-config:
+      # 【主键生成策略】auto = 交给数据库自增（配合表里的 AUTO_INCREMENT）。
+      # ⚠️ 必须显式写！MP 从 3.3.0 起默认值是 ASSIGN_ID（雪花算法）：
+      #    它会自己算一个 19 位长整型**显式插进主键列**，于是 auto_increment 形同虚设、
+      #    ID 直接变成天文数字，和后端接口里"路径参数是 1、2、3"的预期完全脱节。
+      #    本项目主键是 BIGINT UNSIGNED AUTO_INCREMENT，所以这里必须配 auto。
+      id-type: auto
