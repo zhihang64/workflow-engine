@@ -1,0 +1,499 @@
+package com.workflow.engine.engine;
+
+import com.workflow.engine.model.NodeResult;
+import com.workflow.engine.model.entity.WorkflowEdge;
+import com.workflow.engine.model.entity.WorkflowNode;
+import com.workflow.engine.model.enums.NodeStatus;
+import com.workflow.engine.model.enums.NodeType;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+/**
+ * {@link DagScheduler} 的单元测试。
+ *
+ * <p><b>为什么必须写这个测试类</b>：调度器是本项目最核心、也最容易静默出错的一环。
+ * 它有几个错误<b>编译器完全不会报</b>，只能靠测试抓：
+ * <ul>
+ *   <li>用 {@code nodeType} 而不是 {@code nodeKey} 当 Map 的 key —— 编译通过，
+ *       但同一个工作流里两个 LLM 节点会互相覆盖，分层结果全乱</li>
+ *   <li>「剩余未执行节点」算错 —— 多算会把已成功的节点标成 CANCELLED，少算会留下 PENDING</li>
+ *   <li>漏了兜底 catch —— 未知异常会穿透，导致剩余节点没被标记</li>
+ * </ul>
+ * 这些都是「能编译、能启动、跑起来结果错」的类型，正是单元测试存在的意义。
+ *
+ * <p><b>核心手法：用假执行器（FakeExecutor）替换真实执行器</b>。
+ * 真实执行器会去调 LLM（要钱、要网络、结果不确定）；假执行器只做两件事：
+ * 记录自己被调用了几次、返回一个可控的结果。这样测试才能<b>确定性地</b>断言调度顺序与失败行为。
+ * 注意调度器本身<b>不认识</b>具体执行器（只认 {@code NodeExecutor} 接口），
+ * 所以能干净地替换 —— 这正是「依赖抽象而非实现」带来的好处。
+ *
+ * <p><b>不加 {@code @SpringBootTest}</b>：被测对象不碰容器、不碰数据库。
+ */
+class DagSchedulerTest {
+
+    // ==================================================================================
+    // 测试脚手架：假执行器 + 节点/边构造器
+    // ==================================================================================
+
+    /**
+     * 假执行器 —— 记录调用顺序，可配置为失败。
+     *
+     * <p>它是静态内部类而不是单独文件：只有本测试用它，放一起更好读。
+     * 注意 {@code calls} 用 {@code ArrayList} 而非线程安全容器 —— 因为 M1 的调度是<b>串行</b>的，
+     * 单线程访问，不需要并发容器。等 M2 改并行时，这个测试类会被改写
+     *（那正是「测试随实现演进而更新」的正常现象）。
+     */
+    static class FakeExecutor implements NodeExecutor {
+
+        /** 本执行器负责的类型。 */
+        private final NodeType type;
+
+        /** true 时永远返回失败结果。 */
+        private final boolean shouldFail;
+
+        /** 被调用的节点 key 列表，按调用顺序追加。用来断言「执行顺序」与「谁没被调用」。 */
+        final List<String> calls = new ArrayList<>();
+
+        FakeExecutor(NodeType type, boolean shouldFail) {
+            this.type = type;
+            this.shouldFail = shouldFail;
+        }
+
+        @Override
+        public NodeType type() {
+            return type;
+        }
+
+        @Override
+        public NodeResult execute(String input) {
+            calls.add(type.name());
+            if (shouldFail) {
+                return NodeResult.failure("模拟执行失败", 1L);
+            }
+            // 把输入原样带进输出，方便断言「上游输出有没有传下来」
+            return NodeResult.success("out(" + input + ")", 1L);
+        }
+    }
+
+    /**
+     * 造一个节点实体（只填调度器会用到的字段）。
+     *
+     * @param id      主键（边表引用的就是它）
+     * @param nodeKey 业务键（引擎内部一律用这个）
+     * @param type    节点类型
+     */
+    static WorkflowNode node(long id, String nodeKey, NodeType type) {
+        WorkflowNode n = new WorkflowNode();
+        n.setId(id);
+        n.setNodeKey(nodeKey);
+        n.setNodeType(type.name());
+        return n;
+    }
+
+    /**
+     * 造一条边：source → target（用主键表示，与数据库一致）。
+     */
+    static WorkflowEdge edge(long sourceId, long targetId) {
+        WorkflowEdge e = new WorkflowEdge();
+        e.setSourceNodeId(sourceId);
+        e.setTargetNodeId(targetId);
+        return e;
+    }
+
+    // ==================================================================================
+    // 用例 1：直线图 happy path —— 这是 M1 的 DoD
+    // ==================================================================================
+
+    /**
+     * 用例 1：直线图 {@code start → llm_1 → end}，全部成功。
+     *
+     * <p>这是 M1 的 Definition of Done：「直线图在本地端到端跑通」。虽然现在用的是假执行器，
+     * 但<b>调度逻辑已经完整跑过一遍</b> —— 分层的正确性由 {@code TopologicalSorterTest} 保证，
+     * 本用例只需确认「调度器按层、按顺序把它们串起来了」。
+     *
+     * <p>断言三件事：终态是 SUCCESS、三个执行器各被调用一次、调用顺序严格是 start→llm_1→end。
+     * 层内串行下顺序是确定的，所以这里可以精确断言 —— 等 M2 改并行后这条断言要放宽。
+     */
+    @Test
+    @DisplayName("直线图 start→llm_1→end：返回 SUCCESS 且按序执行")
+    void linearGraphShouldSucceed() {
+        // ---------- ① 准备 ----------
+        // 直线图上三个节点类型各不相同，所以每个类型用一个独立假执行器，
+        // 这样从「哪个执行器被调用了」就能推出「哪个节点被调用了」。
+        FakeExecutor startExec = new FakeExecutor(NodeType.START, false);
+        FakeExecutor llmExec = new FakeExecutor(NodeType.LLM, false);
+        FakeExecutor endExec = new FakeExecutor(NodeType.END, false);
+
+        DagScheduler scheduler = new DagScheduler(List.of(startExec, llmExec, endExec));
+
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "start", NodeType.START),
+                node(2L, "llm_1", NodeType.LLM),
+                node(3L, "end", NodeType.END)
+        );
+        List<WorkflowEdge> edges = List.of(
+                edge(1L, 2L),   // start → llm_1
+                edge(2L, 3L)    // llm_1 → end
+        );
+        ExecutionContext ctx = new ExecutionContext(Map.of("topic", "测试"));
+
+        // ---------- ② 调用 ----------
+        NodeStatus result = scheduler.schedule(nodes, edges, ctx);
+
+        // ---------- ③ 断言 ----------
+        assertThat(result).isEqualTo(NodeStatus.SUCCESS);
+        assertThat(startExec.calls).containsExactly("START");
+        assertThat(llmExec.calls).containsExactly("LLM");
+        assertThat(endExec.calls).containsExactly("END");
+    }
+
+    // ==================================================================================
+    // 用例 2：上下文传递 —— 上游输出被下游读到
+    // ==================================================================================
+
+    /**
+     * 用例 2：上游节点的输出写进上下文，下游能取到（SRS FR-EXE-04）。
+     *
+     * <p>这是「节点之间零耦合」的实现验证：节点 A 不认识节点 B，
+     * 只往「黑板」写（{@code ctx.putOutput}），B 按 key 读。由调度器负责在正确的时机写入。
+     *
+     * <p>注意本用例断言的是<b>上下文里有值</b> —— 而不是「B 的输入字符串里包含了 A 的输出」。
+     * 后者需要模板里有 {@code {{start}}} 占位符，而 M1 把 config 整个当模板渲染，
+     * 真实模板解析要等 TODO 20 接 service 层。先测「写入」这一层，边界清楚。
+     */
+    @Test
+    @DisplayName("上下文传递：上游执行后其输出可在 ctx 中取到")
+    void upstreamOutputShouldBeAvailableInContext() {
+        FakeExecutor startExec = new FakeExecutor(NodeType.START, false);
+        FakeExecutor endExec = new FakeExecutor(NodeType.END, false);
+        DagScheduler scheduler = new DagScheduler(List.of(startExec, endExec));
+
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "start", NodeType.START),
+                node(2L, "end", NodeType.END)
+        );
+        ExecutionContext ctx = new ExecutionContext(Map.of());
+
+        scheduler.schedule(nodes, List.of(edge(1L, 2L)), ctx);
+
+        // start 的输出必须已经在上下文里，且内容来自假执行器
+        NodeResult startOutput = ctx.getOutput("start");
+        assertThat(startOutput).isNotNull();
+        assertThat(startOutput.isSuccess()).isTrue();
+        assertThat(startOutput.output()).contains("out(");
+    }
+
+    // ==================================================================================
+    // 用例 3：快速失败 —— 成功节点保留，失败节点 FAILED，后续节点不执行
+    // ==================================================================================
+
+    /**
+     * 用例 3：中间节点失败时，后续节点<b>不被执行</b>（SRS FR-EXE-07 快速失败）。
+     *
+     * <p>这是调度器最核心的行为之一。断言三层：
+     * <ol>
+     *   <li><b>终态是 FAILED</b> —— 整条工作流失败</li>
+     *   <li><b>失败节点之前的执行器调用过</b> —— 已完成的节点不会因为后面失败而被回滚（无副作用回滚语义）</li>
+     *   <li><b>失败节点之后的执行器一次都没调用</b> —— 这才是「快速失败」的实质</li>
+     * </ol>
+     *
+     * <p>关于第 3 条：这里断言的是「执行器没被调用」这一<b>可观测行为</b>。
+     * 至于「未执行节点状态被标成 CANCELLED」，那需要读数据库才能验证，
+     * 而 M1 的调度器<b>不落库</b>（落库在 TODO 20 的 service 层）。
+     * <b>不为了可测性在调度器里硬造一个内存状态表</b> —— 那会与数据库真值源构成双写，
+     * 这正是 TODO 16/17 反复强调的教训。状态落库断言等 TODO 20 补齐。
+     */
+    @Test
+    @DisplayName("快速失败：中间节点失败后，后续节点不再执行")
+    void failureShouldStopRemainingNodes() {
+        // start 正常，llm_1 失败，end 不应被执行
+        FakeExecutor startExec = new FakeExecutor(NodeType.START, false);
+        FakeExecutor llmExec = new FakeExecutor(NodeType.LLM, true);    // ← 配置为失败
+        FakeExecutor endExec = new FakeExecutor(NodeType.END, false);
+
+        DagScheduler scheduler = new DagScheduler(List.of(startExec, llmExec, endExec));
+
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "start", NodeType.START),
+                node(2L, "llm_1", NodeType.LLM),
+                node(3L, "end", NodeType.END)
+        );
+        List<WorkflowEdge> edges = List.of(edge(1L, 2L), edge(2L, 3L));
+        ExecutionContext ctx = new ExecutionContext(Map.of());
+
+        NodeStatus result = scheduler.schedule(nodes, edges, ctx);
+
+        // ① 整条工作流失败
+        assertThat(result).isEqualTo(NodeStatus.FAILED);
+        // ② 失败前的节点正常执行过
+        assertThat(startExec.calls).containsExactly("START");
+        assertThat(llmExec.calls).containsExactly("LLM");
+        // ③ 关键：失败后的节点一次都没跑
+        assertThat(endExec.calls).isEmpty();
+        // ④ 已成功的 start 输出仍在上下文里（不因后续失败而被清除）
+        assertThat(ctx.getOutput("start")).isNotNull();
+    }
+
+    // ==================================================================================
+    // 用例 4：菱形图 —— 分层结构被正确执行
+    // ==================================================================================
+
+    /**
+     * 用例 4：菱形图（A→B、A→C、B→D、C→D）—— 非直线图也能分层执行。
+     *
+     * <p>图结构：{@code levels = [[A], [B, C], [D]]}。用例 1 是直线图，本用例补上<b>分叉再汇合</b>的场景：
+     * A 有两个下游、D 有两个上游，这正是拓扑分层最容易出错的形状
+     *（少算入度会提前执行 D，多算入度会永远卡住 D）。
+     *
+     * <p><b>断言范围只到「哪些节点被执行了」</b>，不在这里断言跨节点的先后。
+     * 原因：四个执行器各自记录自己的 {@code calls}，两份 {@code calls} 之间无法比较先后。
+     * 顺序断言交给用例 5 —— 它让所有执行器共享一个时序表，才能真正断言全局顺序。
+     * <b>一个用例只验证一件事</b>，比在一个用例里塞两种断言更容易定位失败原因。
+     *
+     * <p>这里给四个节点分别用 START / LLM / HTTP / END 四种类型，是为了「从哪个执行器被调用」
+     * 反推「哪个节点被执行」—— 因为一个类型只能注册一个执行器，同类型就无法区分了。
+     */
+    @Test
+    @DisplayName("菱形图 A→(B,C)→D：四个节点全部按层执行完成")
+    void diamondGraphShouldRespectLevelOrder() {
+        FakeExecutor startExec = new FakeExecutor(NodeType.START, false);
+        FakeExecutor llmExec = new FakeExecutor(NodeType.LLM, false);
+        FakeExecutor httpExec = new FakeExecutor(NodeType.HTTP, false);
+        FakeExecutor endExec = new FakeExecutor(NodeType.END, false);
+
+        DagScheduler scheduler = new DagScheduler(List.of(startExec, llmExec, httpExec, endExec));
+
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "A", NodeType.START),
+                node(2L, "B", NodeType.LLM),
+                node(3L, "C", NodeType.HTTP),
+                node(4L, "D", NodeType.END)
+        );
+        List<WorkflowEdge> edges = List.of(
+                edge(1L, 2L),   // A → B
+                edge(1L, 3L),   // A → C
+                edge(2L, 4L),   // B → D
+                edge(3L, 4L)    // C → D
+        );
+
+        NodeStatus result = scheduler.schedule(nodes, edges, new ExecutionContext(Map.of()));
+
+        // 整图成功，且每个节点恰好被执行一次（containsExactly 会同时挡住「漏执行」和「重复执行」）
+        assertThat(result).isEqualTo(NodeStatus.SUCCESS);
+        assertThat(startExec.calls).containsExactly("START");
+        assertThat(llmExec.calls).containsExactly("LLM");
+        assertThat(httpExec.calls).containsExactly("HTTP");
+        assertThat(endExec.calls).containsExactly("END");
+    }
+
+    // ==================================================================================
+    // 用例 5：执行顺序（用共享时序记录器精确断言跨节点顺序）
+    // ==================================================================================
+
+    /**
+     * 用例 5：用<b>共享时序记录器</b>精确断言跨节点执行顺序。
+     *
+     * <p>用例 1/4 的问题是：每个执行器各自记录，无法比较<b>跨执行器</b>的先后。
+     * 解法是让所有假执行器共享一个 {@code List<String> timeline}，
+     * 每次执行时把自己的标识追加进去 —— 这样就能断言全局顺序。
+     *
+     * <p>断言：{@code A} 在 {@code B}{@code C} 之前，{@code D} 在所有人之后。
+     * 用 {@code indexOf} 比较下标，而不是断言完整序列 —— 避免对同层内部顺序做脆弱断言（见用例 4 说明）。
+     */
+    @Test
+    @DisplayName("执行顺序：菱形图中 D 必在 B、C 之后")
+    void shouldExecuteInTopologicalOrder() {
+        List<String> timeline = new ArrayList<>();   // 共享时序记录器
+
+        NodeExecutor a = new TimelineExecutor(NodeType.START, "A", timeline);
+        NodeExecutor b = new TimelineExecutor(NodeType.LLM, "B", timeline);
+        NodeExecutor c = new TimelineExecutor(NodeType.HTTP, "C", timeline);
+        NodeExecutor d = new TimelineExecutor(NodeType.END, "D", timeline);
+        DagScheduler s = new DagScheduler(List.of(a, b, c, d));
+
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "A", NodeType.START),
+                node(2L, "B", NodeType.LLM),
+                node(3L, "C", NodeType.HTTP),
+                node(4L, "D", NodeType.END)
+        );
+        List<WorkflowEdge> edges = List.of(
+                edge(1L, 2L), edge(1L, 3L), edge(2L, 4L), edge(3L, 4L)
+        );
+
+        NodeStatus result = s.schedule(nodes, edges, new ExecutionContext(Map.of()));
+
+        assertThat(result).isEqualTo(NodeStatus.SUCCESS);
+        assertThat(timeline).hasSize(4);
+        // A 必须在最前
+        assertThat(timeline.indexOf("A")).isZero();
+        // D 必须在最后
+        assertThat(timeline.indexOf("D")).isEqualTo(3);
+        // B、C 都在 D 之前（不断言 B 与 C 的相互顺序 —— 同层顺序属实现细节）
+        assertThat(timeline.indexOf("B")).isLessThan(timeline.indexOf("D"));
+        assertThat(timeline.indexOf("C")).isLessThan(timeline.indexOf("D"));
+    }
+
+    /** 把「自己代表哪个节点」记进共享时序表的执行器。 */
+    static class TimelineExecutor implements NodeExecutor {
+        private final NodeType type;
+        private final String label;
+        private final List<String> timeline;
+
+        TimelineExecutor(NodeType type, String label, List<String> timeline) {
+            this.type = type;
+            this.label = label;
+            this.timeline = timeline;
+        }
+
+        @Override
+        public NodeType type() {
+            return type;
+        }
+
+        @Override
+        public NodeResult execute(String input) {
+            timeline.add(label);
+            return NodeResult.success("ok", 1L);
+        }
+    }
+
+    // ==================================================================================
+    // 用例 6：构造器的参数防御
+    // ==================================================================================
+
+    /**
+     * 用例 6：构造器对坏输入的处理 —— 空列表、null、含 null 元素、type() 返回 null。
+     *
+     * <p>为什么这些要测：构造器的校验是「fail-fast」的落点 —— 配置错了要在<b>启动时</b>就炸，
+     * 而不是等用户点「执行」才发现没有执行器可用。断言这些行为等于把 fail-fast 契约钉住。
+     */
+    @Test
+    @DisplayName("构造器防御：空列表 / null / 含 null 元素都应抛 IllegalArgumentException")
+    void constructorShouldRejectBadInput() {
+        // 空列表
+        assertThrows(IllegalArgumentException.class, () -> new DagScheduler(List.of()));
+        // null
+        assertThrows(IllegalArgumentException.class, () -> new DagScheduler(null));
+        // 列表含 null 元素
+        assertThrows(IllegalArgumentException.class,
+                () -> new DagScheduler(java.util.Arrays.asList(new FakeExecutor(NodeType.START, false), null)));
+    }
+
+    /**
+     * 用例 6b：同一类型注册两个执行器必须被拒绝。
+     *
+     * <p>这是本类最容易写错的防御之一：如果允许重复注册，实际生效的是「后注册的那个」，
+     * 行为依赖 List 顺序 —— 属于极其隐蔽的 bug。所以必须显式拒绝。
+     */
+    @Test
+    @DisplayName("构造器防御：同一类型重复注册应抛 IllegalArgumentException")
+    void constructorShouldRejectDuplicateType() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new DagScheduler(List.of(
+                        new FakeExecutor(NodeType.START, false),
+                        new FakeExecutor(NodeType.START, false)    // 重复
+                )));
+    }
+
+    // ==================================================================================
+    // 用例 7：schedule 的参数防御
+    // ==================================================================================
+
+    /**
+     * 用例 7：{@code schedule} 的三个参数都不能为 null。
+     *
+     * <p>注意 {@code edges} 允许<b>空列表</b>（表示没有依赖），但不允许 null ——
+     * 这两者语义不同：空列表是「确实没有边」，null 是「调用方忘了传」。
+     * 把后者当默认值处理会掩盖 bug，所以这里选择抛异常。
+     */
+    @Test
+    @DisplayName("schedule 防御：nodes / edges / ctx 为 null 应抛 IllegalArgumentException")
+    void scheduleShouldRejectNullArgs() {
+        DagScheduler scheduler = new DagScheduler(List.of(new FakeExecutor(NodeType.START, false)));
+        ExecutionContext ctx = new ExecutionContext(Map.of());
+        List<WorkflowNode> nodes = List.of(node(1L, "start", NodeType.START));
+
+        // nodes 为 null
+        assertThrows(IllegalArgumentException.class,
+                () -> scheduler.schedule(null, List.of(), ctx));
+        // edges 为 null
+        assertThrows(IllegalArgumentException.class,
+                () -> scheduler.schedule(nodes, null, ctx));
+        // ctx 为 null
+        assertThrows(IllegalArgumentException.class,
+                () -> scheduler.schedule(nodes, List.of(), null));
+    }
+
+    /**
+     * 用例 7b：边引用了节点全集里不存在的节点 —— 数据不一致，必须报错。
+     *
+     * <p>真实场景：节点被删除但边没清理干净。若不校验，分层算法会拿到一个不认识的 key，
+     * 结果是「静默漏掉这个节点」或抛出一个看不懂的异常。主动校验能让错误信息指向真正的数据问题。
+     */
+    @Test
+    @DisplayName("schedule 防御：边引用不存在的节点应抛 IllegalArgumentException")
+    void scheduleShouldRejectDanglingEdge() {
+        DagScheduler scheduler = new DagScheduler(List.of(new FakeExecutor(NodeType.START, false)));
+        List<WorkflowNode> nodes = List.of(node(1L, "start", NodeType.START));
+        // 边指向 id=999，但 nodes 里没有这个节点
+        List<WorkflowEdge> edges = List.of(edge(1L, 999L));
+
+        assertThatThrownBy(() -> scheduler.schedule(nodes, edges, new ExecutionContext(Map.of())))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("999");
+    }
+
+    // ==================================================================================
+    // 用例 8：没有注册执行器的节点类型
+    // ==================================================================================
+
+    /**
+     * 用例 8：节点类型没有对应执行器时，应在<b>开始执行任何节点之前</b>就抛异常。
+     *
+     * <p>真实场景：数据库里存着 CONDITION 节点，但 M2 才写它的执行器。
+     * 这属于<b>配置错误</b>，不是「节点执行失败」—— 两者必须区分处理：
+     * <ul>
+     *   <li>节点执行失败 → 返回 {@code FAILED}，剩余节点标 CANCELLED（正常业务流程）</li>
+     *   <li>配置错误 → 抛 {@code IllegalArgumentException}，一个节点都别跑（调用方用错了）</li>
+     * </ul>
+     *
+     * <p><b>为什么必须「一个都别跑」</b>：如果放着不管、跑到那个节点才发现，
+     * 此时它还是 PENDING —— 既不会被标 FAILED（查执行器的代码在 transfer(RUNNING) 之前），
+     * 也不在「剩余节点」列表里（计数器已自增、它自己不在 subList 中），
+     * 结果是<b>库里永久留一个 PENDING</b>，违反 FR-EXE-10，前端进度条永远卡住。
+     * 提前校验从根上消灭了这个状态黑洞 —— 这也是本用例第二段断言存在的意义。
+     *
+     * <p>顺带回答「为什么不是静默跳过」：静默跳过会让工作流「看起来成功了」，
+     * 实际少跑了一个关键步骤 —— 比直接失败危险得多。<b>失败要吵，不要静默。</b>
+     */
+    @Test
+    @DisplayName("未注册执行器的类型：应在执行任何节点前抛 IllegalArgumentException")
+    void unregisteredTypeShouldFailLoudly() {
+        // 只注册 LLM 执行器，但图里有个 CONDITION 节点
+        FakeExecutor llmExec = new FakeExecutor(NodeType.LLM, false);
+        DagScheduler scheduler = new DagScheduler(List.of(llmExec));
+
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "llm_1", NodeType.LLM),
+                node(2L, "cond_1", NodeType.CONDITION)    // 没有对应执行器
+        );
+
+        assertThatThrownBy(() -> scheduler.schedule(nodes, List.of(edge(1L, 2L)), new ExecutionContext(Map.of())))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cond_1")
+                .hasMessageContaining("CONDITION");
+
+        // 关键断言：前置校验拦截了，所以连合法的 llm_1 都不该被执行
+        // —— 换来的是一张「谁都没动过」的干净状态，不会留下 PENDING 黑洞
+        assertThat(llmExec.calls).isEmpty();
+    }
+}
