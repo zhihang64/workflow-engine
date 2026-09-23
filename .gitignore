@@ -42,3 +42,6 @@ db/legacy-*.sql
 
 # ---------- Spring Initializr 模板产物（无用说明文件）----------
 HELP.md
+
+# ---------- AI 参考实现暂存区（不参与版本控制）----------
+.ai-reference/

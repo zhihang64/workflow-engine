@@ -110,3 +110,16 @@ mybatis-plus:
       #    ID 直接变成天文数字，和后端接口里"路径参数是 1、2、3"的预期完全脱节。
       #    本项目主键是 BIGINT UNSIGNED AUTO_INCREMENT，所以这里必须配 auto。
       id-type: auto
+
+# ============================================================
+# LLM 节点配置
+# ============================================================
+llm:
+  # 【占位实现开关】true = 使用 StubLlmClient，不真的调模型，返回固定文本。
+  # M1 阶段保持 true：目标是先验证"调度链路能跑通"，而不是模型效果。
+  # 接入真模型（DeepSeek 等）时：把这里改成 false，并新建一个
+  # @Component + @ConditionalOnProperty(name="llm.stub-enabled", havingValue="false")
+  # 的实现类即可，LlmExecutor 无需任何改动。
+  # ⚠️ 注意不要用 @ConditionalOnMissingBean 来实现这个开关 ——
+  #    它用在 @Component 上会把自己也算进判断，导致两个实现都不注册（实测踩过，详见 StubLlmClient 注释）。
+  stub-enabled: true
