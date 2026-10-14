@@ -12,7 +12,7 @@
     <artifactId>workflow-engine</artifactId>
     <version>0.1.0</version>
     <name>WorkflowEngine</name>
-    <description>AI Agent 工作流引擎 - 可视化 AI 工作流编排平台</description>
+    <description>可配置的 DAG 任务编排引擎 - 基于拓扑排序的可靠任务调度内核，AI 调用作为可插拔节点类型接入</description>
 
     <properties>
         <java.version>21</java.version>
