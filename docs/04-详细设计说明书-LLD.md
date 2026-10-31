@@ -1,8 +1,8 @@
 # 04 · 详细设计说明书（LLD）
 
 > **文档编号**：WFE-LLD-2026-001
-> **版本**：v1.1
-> **日期**：2026-09-14
+> **版本**：v1.2
+> **日期**：2026-10-22
 > **上游依据**：03-HLD v1.0
 
 ---
@@ -233,7 +233,11 @@ do:
 
 统一响应体：`{ "code": 200, "message": "ok", "data": {...} }`。完整 schema 由 springdoc 生成（`/v3/api-docs` + Swagger UI）。
 
-### 4.1 定义管理（已实现）
+### 4.1 定义管理（实现待重写）
+
+> ⚠️ **状态（2026-10-22 核实）**：本节的 URI 是**目标态契约**。M0「从零重写」已移除旧骨架的
+> `WorkflowController` / `WorkflowService`，当前 `controller/` 与 `service/impl/` 下**只有
+> `package-info.java`，业务代码 0%**——现在直接调这些接口会返回 404。REST 层排在 TODO 20 之后。
 
 | 方法   | 路径                                 | 说明                     |
 |--------|--------------------------------------|--------------------------|
@@ -276,6 +280,21 @@ do:
 | 1004 | 409  | 非法状态跃迁 / 有执行记录的删除    |
 | 2001 | 500  | 引擎内部错误                       |
 | 2002 | 504  | 节点超时（信息在执行详情中）       |
+
+### 4.5 实现状态对照（2026-10-22 实测）
+
+| 层 | 目标类 | 当前状态 |
+|----|--------|----------|
+| Controller | `WorkflowController` / `ExecutionController` | ⬜ 未实现（仅 `controller/package-info.java`） |
+| Service | `WorkflowService` / `ExecutionService` | ⬜ 未实现（仅 `service/impl/package-info.java`） |
+| 引擎 | `DagScheduler` / `TopologicalSorter` / `ExecutionContext` / `ExecutionStateMachine` | ✅ 已实现 |
+| 执行器 | `StartExecutor` / `EndExecutor` / `LlmExecutor` | ✅ 已实现 |
+| 外部端口 | `LlmClient` / `StubLlmClient` | ✅ 已实现（stub 由 `llm.stub-enabled: true` 启用） |
+| 持久化 | 5 实体 + 4 Mapper + `schema.sql` | ✅ 已实现；**落库调用（TODO 20）尚未接** |
+| SSE | `SseEventHub` | ⬜ 未实现（M2-B） |
+
+> 因此**当前可验证的能力是「纯内存的 DAG 调度 + 三执行器」**，不含 HTTP 入口与数据库落库。
+> 单元测试 76 例全绿（`mvn test`，JDK 21.0.11）。
 
 ---
 
@@ -345,3 +364,4 @@ sequenceDiagram
 |------|------------|----------|------|
 | v1.0 | 2026-09-14 | 初版     | 周   |
 | v1.1 | 2026-09-15 | 状态标注更正：§4.1「定义管理（已实现）」改为「实现待重写」——M0 从零重写已移除旧骨架代码（备份 tag `backup/skeleton-v0.1`），避免"看着文档以为接口能用"；§2.3 标题由「补充建议」改为「已并入 schema.sql 初始 DDL」（字段已直接落在建表语句里，无需再执行 ALTER） | 周   |
+| v1.2 | 2026-10-22 | **补正 v1.1 的实际遗漏**：v1.1 变更记录声称已把 §4.1 改为「实现待重写」，但标题一直没改，本次真正落到标题并加状态说明；新增 **§4.5 实现状态对照**，逐层标注 Controller / Service / 引擎 / 执行器 / 持久化 / SSE 的真实进度 | 周   |

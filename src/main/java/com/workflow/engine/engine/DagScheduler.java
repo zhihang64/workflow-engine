@@ -5,6 +5,7 @@ import com.workflow.engine.model.entity.WorkflowEdge;
 import com.workflow.engine.model.entity.WorkflowNode;
 import com.workflow.engine.model.enums.NodeStatus;
 import com.workflow.engine.model.enums.NodeType;
+import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -46,6 +47,8 @@ import java.util.Map;
  * 它<b>有状态</b> —— 持有执行器注册表；而注册表的内容依赖 Spring 容器注入的实现类。
  * 静态类没法参与依赖注入，也没法在测试里替换成假的执行器（那样测试就会真的去调 LLM）。
  */
+
+@Slf4j
 public class DagScheduler {
 
     /** 执行器注册表：节点类型 → 该类型的执行器。构造完成后不再变更，语义上只读。 */
@@ -117,6 +120,10 @@ public class DagScheduler {
      * 真正「调用方用错了」的错误（参数为空、图不合法）才抛异常。
      */
     public NodeStatus schedule(List<WorkflowNode> nodes, List<WorkflowEdge> edges, ExecutionContext ctx) {
+        return schedule(nodes,edges,ctx,ExecutionListener.NOOP);
+    }
+
+    public NodeStatus schedule(List<WorkflowNode> nodes, List<WorkflowEdge> edges, ExecutionContext ctx, ExecutionListener listener) {
         // ===== 第 1 步：参数校验 =====
         // 三个都不能为 null。edges 允许空列表（表示节点之间没有依赖，全部在同一层）。
         if (nodes == null) {
@@ -128,6 +135,9 @@ public class DagScheduler {
         if (ctx == null) {
             throw new IllegalArgumentException("ctx 不能为 null");
         }
+
+
+        ExecutionListener effective = (listener == null) ? ExecutionListener.NOOP : listener;
 
         // ===== 第 2 步：nodes 拆成三样 =====
         // ⚠️ 三个 Map 的 key 全部用 nodeKey（业务键），不是 nodeType（类型）！
@@ -197,7 +207,7 @@ public class DagScheduler {
                     // 计数器在调用前自增：runNode 抛异常时 processed 恰好指向「失败的那个 + 1」，
                     // 也就是「已经处理过的个数」，从 all 里切掉这些就是「还没跑的」。
                     processed++;
-                    runNode(nodeByKey.get(nodeKey), ctx);
+                    runNode(nodeByKey.get(nodeKey), ctx,effective);
                 }
             }
             return NodeStatus.SUCCESS;
@@ -206,7 +216,7 @@ public class DagScheduler {
             // 快速失败：中断整条工作流，把「还没轮到」的节点统一标 CANCELLED（不是 FAILED）。
             // 注意 subList 是左闭右开：all.subList(processed, all.size()) 拿到 processed 之后的全部。
             List<String> remaining = all.subList(processed, all.size());
-            cancelRemaining(remaining, ctx);
+            cancelRemaining(remaining, ctx,effective);
             return NodeStatus.FAILED;
         }
     }
@@ -218,7 +228,7 @@ public class DagScheduler {
      * @param ctx  执行上下文
      * @throws NodeExecutionException 节点执行失败
      */
-    private void runNode(WorkflowNode node, ExecutionContext ctx) {
+    private void runNode(WorkflowNode node, ExecutionContext ctx,ExecutionListener listener) {
         String nodeKey = node.getNodeKey();
 
         // ===== 第 1 步：节点类型字符串 → 枚举 =====
@@ -244,6 +254,9 @@ public class DagScheduler {
         // 而节点此时已是终态 SUCCESS → 抛出「非法跃迁 SUCCESS→FAILED」，
         // 把真正的故障覆盖掉，排查时看到的是非法跃迁而不是原始错误。
         ExecutionStateMachine.transfer(NodeStatus.PENDING, NodeStatus.RUNNING);
+        notifyNodeStart(listener, nodeKey);
+
+
 
         try {
             // ===== 第 4 步：渲染模板 → 执行 → 写上下文 =====
@@ -269,11 +282,15 @@ public class DagScheduler {
 
             // ===== 第 5 步：RUNNING → SUCCESS =====
             ExecutionStateMachine.transfer(NodeStatus.RUNNING, NodeStatus.SUCCESS);
+            notifyNodeFinish(listener, nodeKey, NodeStatus.SUCCESS, result.output(), null);
+
 
         } catch (NodeExecutionException e) {
             // 已知失败（执行器报错 / 抛了 NodeExecutionException）：标 FAILED 后原样向上抛，
             // 不包装 —— 再包一层只会让堆栈更长、更难读。
             ExecutionStateMachine.transfer(NodeStatus.RUNNING, NodeStatus.FAILED);
+            notifyNodeFinish(listener, nodeKey, NodeStatus.FAILED, null, e.getMessage());
+
             throw e;
 
         } catch (Exception e) {
@@ -282,6 +299,8 @@ public class DagScheduler {
             // 必须包装成 NodeExecutionException：schedule 只认这一种异常，
             // 不在这里转换的话，未受检异常会直接穿透 schedule，导致剩余节点没被标 CANCELLED。
             ExecutionStateMachine.transfer(NodeStatus.RUNNING, NodeStatus.FAILED);
+            notifyNodeFinish(listener, nodeKey, NodeStatus.FAILED, null, e.getMessage());
+
             throw new NodeExecutionException(nodeKey, e.getMessage(), e);
         }
     }
@@ -306,10 +325,58 @@ public class DagScheduler {
      *
      * @param remainingKeys 尚未执行的节点 key 列表
      * @param ctx           执行上下文（本方法不读它，保留参数是为了将来写执行记录时能用上）
+     * @param listener
      */
-    private void cancelRemaining(List<String> remainingKeys, ExecutionContext ctx) {
+    private void cancelRemaining(List<String> remainingKeys, ExecutionContext ctx,ExecutionListener listener) {
         for (String nodeKey : remainingKeys) {
             ExecutionStateMachine.transfer(NodeStatus.PENDING, NodeStatus.CANCELLED);
+            // 被取消的节点同样要通知 —— 这是落库最容易漏的一处：
+            // 若只在「跑过的节点」上回调，库里这些节点就永远停在 PENDING，
+            // 前端看到的是「还在排队」，而这次执行其实早就结束了（违反 FR-EXE-10）。
+            // errorMessage 写一句人能看懂的原因，方便事后查「为什么这个节点没跑」。
+            notifyNodeFinish(listener, nodeKey, NodeStatus.CANCELLED, null, "上游节点失败，本节点未执行");
+        }
+    }
+
+    // ==================================================================================
+    // 监听器通知：统一在这里「吞掉监听器异常」
+    // ==================================================================================
+
+    /**
+     * 通知监听器「节点开始」，并吞掉监听器抛出的任何异常。
+     *
+     * <p><b>为什么必须吞</b>（这是个很容易踩的坑）：
+     * 若让监听器的异常自由传播，它会被 {@code runNode} 的兜底 {@code catch (Exception)}
+     * 捕获，于是「落库时数据库连不上」被当成「节点执行失败」——
+     * 一个本来跑成功的节点在库里变成 {@code FAILED}，问题定位彻底跑偏。
+     *
+     * <p>语义上监听器是<b>观察者</b>：它只记录事实，不参与决策，所以它的失败
+     * 不应改变调度结果。正确做法是记日志、继续跑。
+     *
+     * <p>吞掉不等于忽略 —— 这里打 WARN 并带上堆栈，出问题能查到。
+     */
+    private void notifyNodeStart(ExecutionListener listener, String nodeKey) {
+        try {
+            listener.onNodeStart(nodeKey);
+        } catch (Exception e) {
+            log.warn("执行监听器 onNodeStart 抛异常，已忽略：nodeKey={}", nodeKey, e);
+        }
+    }
+
+    /**
+     * 通知监听器「节点到达终态」，并吞掉监听器抛出的任何异常。理由同 {@link #notifyNodeStart}。
+     *
+     * @param nodeKey      节点业务键
+     * @param status       终态（SUCCESS / FAILED / CANCELLED）
+     * @param output       成功时的输出，否则 null
+     * @param errorMessage 失败/取消原因，否则 null
+     */
+    private void notifyNodeFinish(ExecutionListener listener, String nodeKey, NodeStatus status,
+                                  String output, String errorMessage) {
+        try {
+            listener.onNodeFinish(nodeKey, status, output, errorMessage);
+        } catch (Exception e) {
+            log.warn("执行监听器 onNodeFinish 抛异常，已忽略：nodeKey={}, status={}", nodeKey, status, e);
         }
     }
 }

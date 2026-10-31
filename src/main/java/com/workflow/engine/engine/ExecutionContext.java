@@ -34,7 +34,7 @@ public class ExecutionContext {
      * <p>编译成 {@code static final} 常量复用：{@code Pattern.compile} 开销不小，
      * 放在 render 里每次调用都编译一遍是浪费。
      */
-    private static final Pattern PLACEHOLDER = Pattern.compile("\\{\\{([\\w.]+)}}");
+    private static final Pattern PLACEHOLDER = Pattern.compile("\\{\\{([\\p{L}\\p{N}_.]+)}}");
 
     /** 本次工作流的全局输入（触发执行时传入的参数），构建后不再改动。 */
     private final Map<String, Object> globalInput;
@@ -141,15 +141,22 @@ public class ExecutionContext {
 
             // 从「黑板」上取这个节点的产出
             NodeResult result = nodeOutputs.get(spec);
-            if (result == null) {
-                // 带上「当前已有哪些 key」：排查时一眼看出是 key 拼错了、还是上游节点压根没跑
+            String value;
+            if (result != null) {
+                value = result.output() == null ? "" : result.output();
+            } else if (globalInput.containsKey(spec)) {
+                Object raw = globalInput.get(spec);
+                value = raw == null ? "" : String.valueOf(raw);
+
+            }else {
+            // 带上「当前已有哪些 key」：排查时一眼看出是 key 拼错了、还是上游节点压根没跑
                 throw new MissingReferenceException(
-                        "模板引用了不存在的节点输出：{{" + spec + "}}，当前已有：" + nodeOutputs.keySet(),
+                        "模板引用了不存在的节点输出：{{" + spec + "}}，当前已有节点输出：" + nodeOutputs.keySet()+",全局输入:"+globalInput.keySet(),
                         spec);
             }
 
             // 节点跑成功但没有输出内容 → 替换成空串，不算错误
-            String value = result.output() == null ? "" : result.output();
+//            String value = result.output() == null ? "" : result.output();
 
             // ⚠️⚠️ 必须用 Matcher.quoteReplacement 转义！
             // appendReplacement 的第二个参数不是「普通字符串」，里面的 $ 和 \ 有特殊含义
