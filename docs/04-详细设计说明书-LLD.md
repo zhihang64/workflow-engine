@@ -286,15 +286,15 @@ do:
 | 层 | 目标类 | 当前状态 |
 |----|--------|----------|
 | Controller | `WorkflowController` / `ExecutionController` | ⬜ 未实现（仅 `controller/package-info.java`） |
-| Service | `WorkflowService` / `ExecutionService` | ⬜ 未实现（仅 `service/impl/package-info.java`） |
+| Service | `WorkflowService` / `ExecutionService` | 🟡 部分实现：`ExecutionService`（`ExecutionServiceImpl`）✅ 已实现；`WorkflowService` ⬜ 未实现 |
 | 引擎 | `DagScheduler` / `TopologicalSorter` / `ExecutionContext` / `ExecutionStateMachine` | ✅ 已实现 |
 | 执行器 | `StartExecutor` / `EndExecutor` / `LlmExecutor` | ✅ 已实现 |
 | 外部端口 | `LlmClient` / `StubLlmClient` | ✅ 已实现（stub 由 `llm.stub-enabled: true` 启用） |
 | 持久化 | 5 实体 + 4 Mapper + `schema.sql` | ✅ 已实现；**落库调用（TODO 20）尚未接** |
 | SSE | `SseEventHub` | ⬜ 未实现（M2-B） |
 
-> 因此**当前可验证的能力是「纯内存的 DAG 调度 + 三执行器」**，不含 HTTP 入口与数据库落库。
-> 单元测试 76 例全绿（`mvn test`，JDK 21.0.11）。
+> 因此**当前可验证的能力是「DAG 调度 + 三执行器 + 执行落库（M1-D 已完成）」**，尚不含 HTTP 入口。
+> 单元/集成测试 81 例全绿（`mvn test`，JDK 21.0.13）。
 
 ---
 
