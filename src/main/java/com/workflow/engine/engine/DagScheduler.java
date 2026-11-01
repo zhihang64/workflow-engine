@@ -7,10 +7,12 @@ import com.workflow.engine.model.enums.NodeStatus;
 import com.workflow.engine.model.enums.NodeType;
 import lombok.extern.slf4j.Slf4j;
 
-import java.util.ArrayList;
-import java.util.HashMap;
+import java.awt.*;
+import java.util.*;
 import java.util.List;
-import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 
 /**
  * DAG 调度器 —— 按拓扑分层依次执行节点，任一步失败立即中断整条工作流。
@@ -53,14 +55,17 @@ public class DagScheduler {
 
     /** 执行器注册表：节点类型 → 该类型的执行器。构造完成后不再变更，语义上只读。 */
     private final Map<NodeType, NodeExecutor> registry;
+    private final ExecutorService nodePool;
 
     /**
      * 构造器：从一组执行器建出注册表。
      *
      * @param executors 所有可用的执行器；Spring 注入 {@code List<NodeExecutor>} 时会自动收集全部实现类
+     * @param nodePool
      * @throws IllegalArgumentException 列表为空、含 null 元素、元素 type() 为 null、或同一类型重复注册
      */
-    public DagScheduler(List<NodeExecutor> executors) {
+    public DagScheduler(List<NodeExecutor> executors, ExecutorService nodePool) {
+
         // ===== 第 1 步：校验入参非空 =====
         // 空列表必须现在拦。放过去的话后果是：应用能正常启动，
         // 等用户点「执行」才报「找不到执行器」，排查成本高得多。
@@ -102,6 +107,7 @@ public class DagScheduler {
         // 用 putIfAbsent 而不是 containsKey + put：一次哈希查找完成，少一次遍历。
         // putIfAbsent 返回「原有的值」，为 null 说明是首次注册 —— 这是 Java 8+ 的惯用写法。
         this.registry = Map.copyOf(built);
+        this.nodePool = nodePool;
     }
 
     /**
@@ -196,18 +202,46 @@ public class DagScheduler {
         }
 
         // 把分层结果展平成一份，供「算剩余未执行节点」用。
-        // 用展平表 + 全局计数器，比用 (i, j) 双层下标清晰得多 —— 后者在跨层时极易算错。
+        // 用展平表 + 全局计数器，比用 (i, j) 双层下标清晰得多 —— 后者在跨层时极易算错.
         List<String> all = levels.stream().flatMap(List::stream).toList();
-        int processed = 0;
+//        int processed = 0;
+
+        java.util.Set<String> finished =java.util.Collections.synchronizedSet(new java.util.HashSet<>());
 
         // ===== 第 6 步：逐层推进 + 快速失败 =====
         try {
             for (List<String> level : levels) {
+//                for (String nodeKey : level) {
+//                    // 计数器在调用前自增：runNode 抛异常时 processed 恰好指向「失败的那个 + 1」，
+//                    // 也就是「已经处理过的个数」，从 all 里切掉这些就是「还没跑的」。
+//                    processed++;
+//                    runNode(nodeByKey.get(nodeKey), ctx,effective);
+//                }
+
+                List<Future<?>> futures = new ArrayList<>(level.size());
+
                 for (String nodeKey : level) {
-                    // 计数器在调用前自增：runNode 抛异常时 processed 恰好指向「失败的那个 + 1」，
-                    // 也就是「已经处理过的个数」，从 all 里切掉这些就是「还没跑的」。
-                    processed++;
-                    runNode(nodeByKey.get(nodeKey), ctx,effective);
+                    WorkflowNode node = nodeByKey.get(nodeKey);
+                    futures.add(nodePool.submit(() -> {runNode(node,ctx,effective);
+                    finished.add(nodeKey);
+                    }));
+
+                }
+                for (Future<?> f : futures) {
+                    try {
+                        f.get();
+                    } catch (ExecutionException e) {
+                        Throwable cause = e.getCause();
+                        if (cause instanceof NodeExecutionException nee) {
+                            throw nee;
+                        }
+
+                        throw new NodeExecutionException(null,"并行执行节点时发生未预期异常",cause);
+
+                    }catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new NodeExecutionException(null,"等待并行节点完成时被中断",e);
+                    }
                 }
             }
             return NodeStatus.SUCCESS;
@@ -215,8 +249,15 @@ public class DagScheduler {
         } catch (NodeExecutionException e) {
             // 快速失败：中断整条工作流，把「还没轮到」的节点统一标 CANCELLED（不是 FAILED）。
             // 注意 subList 是左闭右开：all.subList(processed, all.size()) 拿到 processed 之后的全部。
-            List<String> remaining = all.subList(processed, all.size());
-            cancelRemaining(remaining, ctx,effective);
+//            List<String> remaining = all.subList(processed, all.size());
+//            cancelRemaining(remaining, ctx,effective);
+
+            String failedKey = e.getNodeKey();
+            List<String> remaining = all.stream()
+                    .filter(k -> !finished.contains(k))
+                    .filter(k -> !k.equals(failedKey))
+                    .toList();
+            cancelRemaining(remaining,ctx,effective);
             return NodeStatus.FAILED;
         }
     }

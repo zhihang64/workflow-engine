@@ -79,7 +79,7 @@ class ExecutorIntegrationTest {
                 new StartExecutor(),
                 new EndExecutor(),
                 new LlmExecutor(mapper, client));
-        return new DagScheduler(executors);
+        return new DagScheduler(executors, java.util.concurrent.Executors.newFixedThreadPool(4));
     }
 
     /**

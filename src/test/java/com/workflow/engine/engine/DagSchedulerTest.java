@@ -132,7 +132,7 @@ class DagSchedulerTest {
         FakeExecutor llmExec = new FakeExecutor(NodeType.LLM, false);
         FakeExecutor endExec = new FakeExecutor(NodeType.END, false);
 
-        DagScheduler scheduler = new DagScheduler(List.of(startExec, llmExec, endExec));
+        DagScheduler scheduler = new DagScheduler(List.of(startExec, llmExec, endExec), java.util.concurrent.Executors.newFixedThreadPool(4));
 
         List<WorkflowNode> nodes = List.of(
                 node(1L, "start", NodeType.START),
@@ -174,7 +174,7 @@ class DagSchedulerTest {
     void upstreamOutputShouldBeAvailableInContext() {
         FakeExecutor startExec = new FakeExecutor(NodeType.START, false);
         FakeExecutor endExec = new FakeExecutor(NodeType.END, false);
-        DagScheduler scheduler = new DagScheduler(List.of(startExec, endExec));
+        DagScheduler scheduler = new DagScheduler(List.of(startExec, endExec), java.util.concurrent.Executors.newFixedThreadPool(4));
 
         List<WorkflowNode> nodes = List.of(
                 node(1L, "start", NodeType.START),
@@ -219,7 +219,7 @@ class DagSchedulerTest {
         FakeExecutor llmExec = new FakeExecutor(NodeType.LLM, true);    // ← 配置为失败
         FakeExecutor endExec = new FakeExecutor(NodeType.END, false);
 
-        DagScheduler scheduler = new DagScheduler(List.of(startExec, llmExec, endExec));
+        DagScheduler scheduler = new DagScheduler(List.of(startExec, llmExec, endExec), java.util.concurrent.Executors.newFixedThreadPool(4));
 
         List<WorkflowNode> nodes = List.of(
                 node(1L, "start", NodeType.START),
@@ -269,7 +269,7 @@ class DagSchedulerTest {
         FakeExecutor httpExec = new FakeExecutor(NodeType.HTTP, false);
         FakeExecutor endExec = new FakeExecutor(NodeType.END, false);
 
-        DagScheduler scheduler = new DagScheduler(List.of(startExec, llmExec, httpExec, endExec));
+        DagScheduler scheduler = new DagScheduler(List.of(startExec, llmExec, httpExec, endExec), java.util.concurrent.Executors.newFixedThreadPool(4));
 
         List<WorkflowNode> nodes = List.of(
                 node(1L, "A", NodeType.START),
@@ -317,7 +317,7 @@ class DagSchedulerTest {
         NodeExecutor b = new TimelineExecutor(NodeType.LLM, "B", timeline);
         NodeExecutor c = new TimelineExecutor(NodeType.HTTP, "C", timeline);
         NodeExecutor d = new TimelineExecutor(NodeType.END, "D", timeline);
-        DagScheduler s = new DagScheduler(List.of(a, b, c, d));
+        DagScheduler s = new DagScheduler(List.of(a, b, c, d), java.util.concurrent.Executors.newFixedThreadPool(4));
 
         List<WorkflowNode> nodes = List.of(
                 node(1L, "A", NodeType.START),
@@ -379,13 +379,17 @@ class DagSchedulerTest {
     @Test
     @DisplayName("构造器防御：空列表 / null / 含 null 元素都应抛 IllegalArgumentException")
     void constructorShouldRejectBadInput() {
+        // 每个用例各配一个线程池，避免共享状态导致用例间互相影响
         // 空列表
-        assertThrows(IllegalArgumentException.class, () -> new DagScheduler(List.of()));
+        assertThrows(IllegalArgumentException.class,
+                () -> new DagScheduler(List.of(), java.util.concurrent.Executors.newFixedThreadPool(4)));
         // null
-        assertThrows(IllegalArgumentException.class, () -> new DagScheduler(null));
+        assertThrows(IllegalArgumentException.class,
+                () -> new DagScheduler(null, java.util.concurrent.Executors.newFixedThreadPool(4)));
         // 列表含 null 元素
         assertThrows(IllegalArgumentException.class,
-                () -> new DagScheduler(java.util.Arrays.asList(new FakeExecutor(NodeType.START, false), null)));
+                () -> new DagScheduler(java.util.Arrays.asList(new FakeExecutor(NodeType.START, false), null),
+                        java.util.concurrent.Executors.newFixedThreadPool(4)));
     }
 
     /**
@@ -401,7 +405,7 @@ class DagSchedulerTest {
                 () -> new DagScheduler(List.of(
                         new FakeExecutor(NodeType.START, false),
                         new FakeExecutor(NodeType.START, false)    // 重复
-                )));
+                ), java.util.concurrent.Executors.newFixedThreadPool(4)));
     }
 
     // ==================================================================================
@@ -418,7 +422,7 @@ class DagSchedulerTest {
     @Test
     @DisplayName("schedule 防御：nodes / edges / ctx 为 null 应抛 IllegalArgumentException")
     void scheduleShouldRejectNullArgs() {
-        DagScheduler scheduler = new DagScheduler(List.of(new FakeExecutor(NodeType.START, false)));
+        DagScheduler scheduler = new DagScheduler(List.of(new FakeExecutor(NodeType.START, false)), java.util.concurrent.Executors.newFixedThreadPool(4));
         ExecutionContext ctx = new ExecutionContext(Map.of());
         List<WorkflowNode> nodes = List.of(node(1L, "start", NodeType.START));
 
@@ -442,7 +446,7 @@ class DagSchedulerTest {
     @Test
     @DisplayName("schedule 防御：边引用不存在的节点应抛 IllegalArgumentException")
     void scheduleShouldRejectDanglingEdge() {
-        DagScheduler scheduler = new DagScheduler(List.of(new FakeExecutor(NodeType.START, false)));
+        DagScheduler scheduler = new DagScheduler(List.of(new FakeExecutor(NodeType.START, false)), java.util.concurrent.Executors.newFixedThreadPool(4));
         List<WorkflowNode> nodes = List.of(node(1L, "start", NodeType.START));
         // 边指向 id=999，但 nodes 里没有这个节点
         List<WorkflowEdge> edges = List.of(edge(1L, 999L));
@@ -480,7 +484,7 @@ class DagSchedulerTest {
     void unregisteredTypeShouldFailLoudly() {
         // 只注册 LLM 执行器，但图里有个 CONDITION 节点
         FakeExecutor llmExec = new FakeExecutor(NodeType.LLM, false);
-        DagScheduler scheduler = new DagScheduler(List.of(llmExec));
+        DagScheduler scheduler = new DagScheduler(List.of(llmExec), java.util.concurrent.Executors.newFixedThreadPool(4));
 
         List<WorkflowNode> nodes = List.of(
                 node(1L, "llm_1", NodeType.LLM),
@@ -495,5 +499,147 @@ class DagSchedulerTest {
         // 关键断言：前置校验拦截了，所以连合法的 llm_1 都不该被执行
         // —— 换来的是一张「谁都没动过」的干净状态，不会留下 PENDING 黑洞
         assertThat(llmExec.calls).isEmpty();
+    }
+
+    // ==================================================================================
+    // 用例 9（M2-A）：验证「同层节点真的在并发执行」
+    // ==================================================================================
+
+    /**
+     * 用例 9：用<b>总耗时</b>证明同层节点并行执行。
+     *
+     * <p><b>为什么用耗时来测</b>：B、C 是串行还是并行，"都执行成功"这个结果完全看不出区别 ——
+     * 唯一可靠的可观测信号是总耗时。所以让同层两个节点各 {@code sleep(300)}：
+     * <ul>
+     *   <li>串行：A(300) + B(300) + C(300) + D(300) = <b>约 1200ms</b></li>
+     *   <li>并行：A(300) + max(B,C)(300) + D(300) = <b>约 900ms</b></li>
+     * </ul>
+     * 阈值取 {@code < 1100ms}：离并行的 900 留 200ms 余量给机器抖动，又比串行的 1200 低 100ms，
+     * 只要真正并行就一定过、串行就一定挂。
+     *
+     * <p><b>易错点</b>：{@code sleep} 的 {@link InterruptedException} 必须恢复中断标志
+     * （{@code Thread.currentThread().interrupt()}），否则线程池关停时得不到正确信号。
+     *
+     * <p><b>可能的不稳定</b>：极慢的 CI 机器上 900ms 也可能逼近 1100ms。本机实测稳定；
+     * 若换到负载高的环境偶尔失败，把阈值放宽到 1150（仍小于 1200 的串行值）即可。
+     */
+    @Test
+    @DisplayName("并行验证：同层 B、C 并发执行，总耗时远小于串行")
+    void sameLevelNodesShouldRunConcurrently() {
+        // 一个会「假装干活」的执行器：每种类型睡 300ms，模拟真实节点的耗时。
+        // 用局部类，避免污染测试类的其它用例。
+        class SlowExecutor implements NodeExecutor {
+            private final NodeType type;
+
+            SlowExecutor(NodeType type) {
+                this.type = type;
+            }
+
+            @Override
+            public NodeType type() {
+                return type;
+            }
+
+            @Override
+            public NodeResult execute(String input) {
+                try {
+                    Thread.sleep(300);              // 模拟 300ms 的业务耗时
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();   // 恢复中断标志，别把异常吞掉
+                }
+                return NodeResult.success("ok", 300L);
+            }
+        }
+
+        // 四个节点各用一个独立类型，从「哪个执行器睡过」反推每个节点都被执行。
+        // 第二个参数是并行用的线程池：容量 4 足够本图的 B、C 同时在跑。
+        DagScheduler scheduler = new DagScheduler(List.of(
+                new SlowExecutor(NodeType.START),   // A
+                new SlowExecutor(NodeType.LLM),     // B
+                new SlowExecutor(NodeType.HTTP),    // C
+                new SlowExecutor(NodeType.END)      // D
+        ), java.util.concurrent.Executors.newFixedThreadPool(4));
+
+        // 菱形图：A → (B, C) → D
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "A", NodeType.START),
+                node(2L, "B", NodeType.LLM),
+                node(3L, "C", NodeType.HTTP),
+                node(4L, "D", NodeType.END)
+        );
+        List<WorkflowEdge> edges = List.of(
+                edge(1L, 2L),   // A → B
+                edge(1L, 3L),   // A → C
+                edge(2L, 4L),   // B → D
+                edge(3L, 4L)    // C → D
+        );
+
+        long start = System.currentTimeMillis();
+        NodeStatus result = scheduler.schedule(nodes, edges, new ExecutionContext(Map.of()));
+        long cost = System.currentTimeMillis() - start;
+
+        // 图必须跑成功
+        assertThat(result).isEqualTo(NodeStatus.SUCCESS);
+        // 关键断言：总耗时 < 1100ms 才说明 B、C 是同时在跑（串行会是 ~1200ms）
+        assertThat(cost)
+                .as("同层并行应显著快于串行（实际耗时 %d ms，串行预期约 1200ms）", cost)
+                .isLessThan(1100L);
+    }
+
+    // ==================================================================================
+    // 用例 10（M2-A）：验证「并行下的快速失败」仍然成立
+    // ==================================================================================
+
+    /**
+     * 用例 10：并行执行时，某层有节点失败 → 整图 FAILED，下游层不被执行。
+     *
+     * <p><b>图结构</b>：A(START) → (B(LLM, 故意失败), C(HTTP, 成功)) → D(END)。
+     * B 在第 2 层失败后，调度器应当立即终止，<b>第 3 层的 D 一次都不该被调用</b>。
+     *
+     * <p><b>为什么不断言 C 的执行次数</b>（写 flaky 测试的陷阱）：
+     * 并行下 C 与 B 同时被提交到线程池。B 抛异常时，C 可能已跑完、可能还在跑、
+     * 甚至可能还没被调度 —— 这是<b>不确定</b>的。断言 {@code httpExec.calls} 恰好 1 次会随机挂。
+     * 所以只断言<b>确定发生</b>的三件事：
+     * <ol>
+     *   <li>整图结果 {@code FAILED}；</li>
+     *   <li>{@code endExec.calls} 为空 —— D（下游层）绝对没跑；</li>
+     *   <li>{@code startExec.calls} 恰好 {@code ["START"]} —— A（上游层）必然跑过且只跑一次。</li>
+     * </ol>
+     *
+     * <p><b>已知边界（M2-A 不覆盖）</b>：M2-A 只保证「下游层不再执行」，
+     * <b>不保证取消同层兄弟节点</b>（C 可能已经跑完了）。真正的「同层取消传播」属 M3 范畴。
+     */
+    @Test
+    @DisplayName("并行失败传播：B 失败后 D 不执行，返回 FAILED")
+    void parallelFailureShouldStopDownstream() {
+        FakeExecutor startExec = new FakeExecutor(NodeType.START, false);
+        FakeExecutor llmExec   = new FakeExecutor(NodeType.LLM, true);    // B 故意失败
+        FakeExecutor httpExec  = new FakeExecutor(NodeType.HTTP, false);  // C 成功（次数不断言）
+        FakeExecutor endExec   = new FakeExecutor(NodeType.END, false);   // D 不该被执行
+
+        DagScheduler scheduler = new DagScheduler(List.of(startExec, llmExec, httpExec, endExec), java.util.concurrent.Executors.newFixedThreadPool(4));
+
+        // 与用例 9 相同的菱形图
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "A", NodeType.START),
+                node(2L, "B", NodeType.LLM),
+                node(3L, "C", NodeType.HTTP),
+                node(4L, "D", NodeType.END)
+        );
+        List<WorkflowEdge> edges = List.of(
+                edge(1L, 2L),
+                edge(1L, 3L),
+                edge(2L, 4L),
+                edge(3L, 4L)
+        );
+
+        NodeStatus result = scheduler.schedule(nodes, edges, new ExecutionContext(Map.of()));
+
+        // 断言 1：整图失败
+        assertThat(result).isEqualTo(NodeStatus.FAILED);
+        // 断言 2：D 依赖失败的 B，第 2 层结束即抛异常，第 3 层根本不进 → D 未被调用
+        assertThat(endExec.calls).isEmpty();
+        // 断言 3：A 是第 1 层，必定执行且只执行一次
+        assertThat(startExec.calls).containsExactly("START");
     }
 }
