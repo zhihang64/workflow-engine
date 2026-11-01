@@ -11,10 +11,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 
 /**
  * DAG 调度器 —— 按拓扑分层依次执行节点，任一步失败立即中断整条工作流。
@@ -57,18 +53,6 @@ public class DagScheduler {
 
     /** 执行器注册表：节点类型 → 该类型的执行器。构造完成后不再变更，语义上只读。 */
     private final Map<NodeType, NodeExecutor> registry;
-
-    /**
-     * 并行执行用的线程池（M2-A 引入）。
-     *
-     * <p>固定 4 个线程，含义是「同一层最多同时并行跑 4 个节点」。定太小并行没意义，
-     * 定太大恐打满下游 LLM/HTTP 连接（08 文档风险 R2 要求「线程池限定容量」）。
-     * 用 {@code newFixedThreadPool} 而非 cached：cached 会无限建线程，节点一多即 OOM 或触发限流。
-     *
-     * <p>生命周期：本类由 Spring 单例持有，线程池贯穿应用生命周期，不必每次 schedule 新建。
-     * 线池内是 daemon 线程，应用退出不阻塞 JVM 关闭。
-     */
-    private final ExecutorService nodePool;
 
     /**
      * 构造器：从一组执行器建出注册表。
@@ -118,16 +102,6 @@ public class DagScheduler {
         // 用 putIfAbsent 而不是 containsKey + put：一次哈希查找完成，少一次遍历。
         // putIfAbsent 返回「原有的值」，为 null 说明是首次注册 —— 这是 Java 8+ 的惯用写法。
         this.registry = Map.copyOf(built);
-
-        // ===== 第 3 步：建并行线程池（放在 registry 赋值之后，前面抛异常就不建无用资源） =====
-        // daemon 线程：主线程退出即随之退出，不会拖着 JVM 不让关。
-        this.nodePool = Executors.newFixedThreadPool(
-                4,
-                r -> {
-                    Thread t = new Thread(r, "dag-node-worker");
-                    t.setDaemon(true);
-                    return t;
-                });
     }
 
     /**
@@ -222,63 +196,27 @@ public class DagScheduler {
         }
 
         // 把分层结果展平成一份，供「算剩余未执行节点」用。
+        // 用展平表 + 全局计数器，比用 (i, j) 双层下标清晰得多 —— 后者在跨层时极易算错。
         List<String> all = levels.stream().flatMap(List::stream).toList();
+        int processed = 0;
 
-        // ===== 第 6 步：逐层推进（层内并行）+ 快速失败 =====
-        // 与 M1 的区别：同一层的节点并发执行，本层全部完成后才进入下一层。
-        // 同层节点互不依赖（拓扑分层的定义），所以并行安全；跨层必须串行（否则下游可能早于上游）。
-
-        // 记录「已正常跑完」的节点，供失败时算「还剩哪些没跑」。
-        // 为什么不再用 processed 计数器：并行时多个节点同时在跑，「跑完几个」不再是顺序递增的整数，
-        // 用集合记录「谁跑完了」才准确。用线程安全 Set：多线程同时 add。
-        java.util.Set<String> finished = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
-
+        // ===== 第 6 步：逐层推进 + 快速失败 =====
         try {
             for (List<String> level : levels) {
-                List<Future<?>> futures = new ArrayList<>(level.size());
-
                 for (String nodeKey : level) {
-                    WorkflowNode node = nodeByKey.get(nodeKey);
-                    // 先全部 submit（提交即返回，不阻塞）——这样同层的 B、C 才能同时开跑。
-                    // 若 submit 一个就 get 一个，就退化成串行了。
-                    futures.add(nodePool.submit(() -> {
-                        runNode(node, ctx, effective);
-                        // runNode 正常返回才走到这里，说明该节点成功。失败会抛异常、跳过此行。
-                        finished.add(nodeKey);
-                    }));
-                }
-
-                // 再统一 get 等待本层全部完成；任一失败就中断整条工作流（快速失败）。
-                for (Future<?> f : futures) {
-                    try {
-                        f.get();
-                    } catch (ExecutionException e) {
-                        // 关键坑：任务在别的线程里抛的异常被包成 ExecutionException，
-                        // 真正原因在 getCause()。直接 catch NodeExecutionException 是抓不到的。
-                        Throwable cause = e.getCause();
-                        if (cause instanceof NodeExecutionException nee) {
-                            throw nee;
-                        }
-                        throw new NodeExecutionException(null, "并行执行节点时发生未预期异常", cause);
-                    } catch (InterruptedException e) {
-                        // 等待期间被中断（如应用关闭）：恢复中断标志，转成节点异常向上传播。
-                        Thread.currentThread().interrupt();
-                        throw new NodeExecutionException(null, "等待并行节点完成时被中断", e);
-                    }
+                    // 计数器在调用前自增：runNode 抛异常时 processed 恰好指向「失败的那个 + 1」，
+                    // 也就是「已经处理过的个数」，从 all 里切掉这些就是「还没跑的」。
+                    processed++;
+                    runNode(nodeByKey.get(nodeKey), ctx,effective);
                 }
             }
             return NodeStatus.SUCCESS;
 
         } catch (NodeExecutionException e) {
-            // 快速失败：把「还没跑完」的节点统一标 CANCELLED。
-            // 并行下不能按 processed 下标切 —— 失败那一层里，兄弟节点可能已完成/在执行/未调度。
-            // 用「全集 all - 已完成 finished - 失败节点本身」求差集（失败节点已是 FAILED，不可再标 CANCELLED）。
-            String failedKey = e.getNodeKey();
-            List<String> remaining = all.stream()
-                    .filter(k -> !finished.contains(k))
-                    .filter(k -> !k.equals(failedKey))
-                    .toList();
-            cancelRemaining(remaining, ctx, effective);
+            // 快速失败：中断整条工作流，把「还没轮到」的节点统一标 CANCELLED（不是 FAILED）。
+            // 注意 subList 是左闭右开：all.subList(processed, all.size()) 拿到 processed 之后的全部。
+            List<String> remaining = all.subList(processed, all.size());
+            cancelRemaining(remaining, ctx,effective);
             return NodeStatus.FAILED;
         }
     }

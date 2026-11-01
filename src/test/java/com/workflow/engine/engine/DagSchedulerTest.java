@@ -47,8 +47,9 @@ class DagSchedulerTest {
      * 假执行器 —— 记录调用顺序，可配置为失败。
      *
      * <p>它是静态内部类而不是单独文件：只有本测试用它，放一起更好读。
-     * 注意 {@code calls} 用 {@code Collections.synchronizedList} 包一层：M2-A 起同层节点并行执行，
-     * 多个线程会同时往里 add，普通 ArrayList 会丢数据甚至抛异常。
+     * 注意 {@code calls} 用 {@code ArrayList} 而非线程安全容器 —— 因为 M1 的调度是<b>串行</b>的，
+     * 单线程访问，不需要并发容器。等 M2 改并行时，这个测试类会被改写
+     *（那正是「测试随实现演进而更新」的正常现象）。
      */
     static class FakeExecutor implements NodeExecutor {
 
@@ -58,8 +59,8 @@ class DagSchedulerTest {
         /** true 时永远返回失败结果。 */
         private final boolean shouldFail;
 
-        /** 被调用的节点 key 列表，按调用顺序追加。用线程安全容器：M2 层内并行，多线程同时 add。 */
-        final List<String> calls = java.util.Collections.synchronizedList(new ArrayList<>());
+        /** 被调用的节点 key 列表，按调用顺序追加。用来断言「执行顺序」与「谁没被调用」。 */
+        final List<String> calls = new ArrayList<>();
 
         FakeExecutor(NodeType type, boolean shouldFail) {
             this.type = type;
@@ -310,7 +311,7 @@ class DagSchedulerTest {
     @Test
     @DisplayName("执行顺序：菱形图中 D 必在 B、C 之后")
     void shouldExecuteInTopologicalOrder() {
-        List<String> timeline = java.util.Collections.synchronizedList(new ArrayList<>());   // 共享时序记录器（并行下需线程安全）
+        List<String> timeline = new ArrayList<>();   // 共享时序记录器
 
         NodeExecutor a = new TimelineExecutor(NodeType.START, "A", timeline);
         NodeExecutor b = new TimelineExecutor(NodeType.LLM, "B", timeline);
@@ -494,105 +495,5 @@ class DagSchedulerTest {
         // 关键断言：前置校验拦截了，所以连合法的 llm_1 都不该被执行
         // —— 换来的是一张「谁都没动过」的干净状态，不会留下 PENDING 黑洞
         assertThat(llmExec.calls).isEmpty();
-    }
-
-    // ==================================================================================
-    // 用例 9：M2-A 并行验证 —— 同层节点并发执行（耗时证明）
-    // ==================================================================================
-
-    /**
-     * 用例 9：菱形图 A→(B,C)→D，四个执行器各 sleep 300ms。
-     *
-     * <p><b>为什么用耗时证明并行</b>：B、C 是否「同时」在跑，从最终结果（都成功）看不出来。
-     * 唯一可靠的可观测信号是总耗时：
-     * <ul>
-     *   <li>串行：A + B + C + D = 4×300 = 1200ms</li>
-     *   <li>并行：A + max(B,C) + D = 3×300 = 900ms</li>
-     * </ul>
-     * 断言总耗时 &lt; 1100ms（能区分串行；留 200ms 防慢机抖动）。
-     *
-     * <p>这是「负向验证」：若有人把并行改回串行，本用例会因耗时超阈值失败，守住核心能力不被悄悄改回。
-     */
-    @Test
-    @DisplayName("并行验证：同层 B、C 并发执行，总耗时远小于串行")
-    void sameLevelNodesShouldRunConcurrently() {
-        class SlowExecutor implements NodeExecutor {
-            private final NodeType type;
-            SlowExecutor(NodeType type) { this.type = type; }
-            @Override public NodeType type() { return type; }
-            @Override public NodeResult execute(String input) {
-                try { Thread.sleep(300); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-                return NodeResult.success("ok", 300L);
-            }
-        }
-
-        DagScheduler s = new DagScheduler(List.of(
-                new SlowExecutor(NodeType.START),
-                new SlowExecutor(NodeType.LLM),     // B
-                new SlowExecutor(NodeType.HTTP),    // C
-                new SlowExecutor(NodeType.END)
-        ));
-
-        List<WorkflowNode> nodes = List.of(
-                node(1L, "A", NodeType.START),
-                node(2L, "B", NodeType.LLM),
-                node(3L, "C", NodeType.HTTP),
-                node(4L, "D", NodeType.END)
-        );
-        List<WorkflowEdge> edges = List.of(
-                edge(1L, 2L), edge(1L, 3L), edge(2L, 4L), edge(3L, 4L)
-        );
-
-        long start = System.currentTimeMillis();
-        NodeStatus result = s.schedule(nodes, edges, new ExecutionContext(Map.of()));
-        long cost = System.currentTimeMillis() - start;
-
-        assertThat(result).isEqualTo(NodeStatus.SUCCESS);
-        // 串行 ≥ 1200ms；并行 ≈ 900ms。断言 < 1100ms 即可区分。
-        assertThat(cost)
-                .as("同层并行应显著快于串行（实际耗时 %d ms）", cost)
-                .isLessThan(1100L);
-    }
-
-    // ==================================================================================
-    // 用例 10：M2-A 并行 + 快速失败 —— 同层一个失败，下游不该执行
-    // ==================================================================================
-
-    /**
-     * 用例 10：菱形图 A→(B,C)→D，B 失败、C 成功、D 不该被执行。
-     *
-     * <p>验证并行引入后 M1 的「快速失败」语义没被破坏：B 失败 → 工作流 FAILED → D 一次都不该被调用。
-     *
-     * <p><b>不断言 C 的调用次数</b>：并行下 C 与 B 同时在跑，C 可能已跑完也可能未跑
-     *（「快速失败不强制取消兄弟节点」属 M3 取消传播范畴，见实施指南 §3.3 坑 3）。
-     * 只断言确定的事：FAILED、D 未执行、A 执行过。
-     */
-    @Test
-    @DisplayName("并行失败传播：B 失败后 D 不执行，返回 FAILED")
-    void parallelFailureShouldStopDownstream() {
-        FakeExecutor startExec = new FakeExecutor(NodeType.START, false);
-        FakeExecutor llmExec   = new FakeExecutor(NodeType.LLM, true);    // B 失败
-        FakeExecutor httpExec  = new FakeExecutor(NodeType.HTTP, false);  // C 成功
-        FakeExecutor endExec   = new FakeExecutor(NodeType.END, false);   // D 不该跑
-
-        DagScheduler s = new DagScheduler(List.of(startExec, llmExec, httpExec, endExec));
-
-        List<WorkflowNode> nodes = List.of(
-                node(1L, "A", NodeType.START),
-                node(2L, "B", NodeType.LLM),
-                node(3L, "C", NodeType.HTTP),
-                node(4L, "D", NodeType.END)
-        );
-        List<WorkflowEdge> edges = List.of(
-                edge(1L, 2L), edge(1L, 3L), edge(2L, 4L), edge(3L, 4L)
-        );
-
-        NodeStatus result = s.schedule(nodes, edges, new ExecutionContext(Map.of()));
-
-        assertThat(result).isEqualTo(NodeStatus.FAILED);
-        // D 依赖 B 和 C，B 失败后第 2 层结束即抛异常，第 3 层根本不进 → D 未被调用
-        assertThat(endExec.calls).isEmpty();
-        // A 作为第 1 层必然执行过
-        assertThat(startExec.calls).containsExactly("START");
     }
 }
