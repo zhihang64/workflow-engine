@@ -16,4 +16,10 @@ public interface ExecutionListener {
 
     default void onNodeFinish(String nodeKey, NodeStatus status,String output,String errorMessage){
     }
+
+
+    default void onExecutionStart(Long executionId,NodeStatus status){
+    }
+    default void onExecutionFinish(Long executionId,NodeStatus status,String errorNode,String errorMessage){
+    }
 }

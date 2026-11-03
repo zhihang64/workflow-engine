@@ -2,6 +2,7 @@ package com.workflow.engine;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 /**
  * workflow-engine 应用启动类（整个工程的唯一入口）。
@@ -26,6 +27,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  * <p>与 docs/05-开发规范.md §1.1 的分层约定一致：本类是"入口"，不属于任何业务层，
  * 因此不该出现数据访问、业务判断等代码。
  */
+@EnableScheduling
 @SpringBootApplication
 public class WorkflowEngineApplication {
 

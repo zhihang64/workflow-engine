@@ -4,12 +4,15 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.workflow.engine.engine.DagScheduler;
 import com.workflow.engine.engine.ExecutionContext;
 import com.workflow.engine.engine.ExecutionListener;
+import com.workflow.engine.engine.event.ExecutionStatusEvent;
+import com.workflow.engine.engine.event.NodeStatusEvent;
 import com.workflow.engine.mapper.*;
 import com.workflow.engine.model.NodeResult;
 import com.workflow.engine.model.entity.*;
 import com.workflow.engine.model.enums.NodeStatus;
 import com.workflow.engine.model.enums.NodeType;
 import com.workflow.engine.service.ExecutionService;
+import com.workflow.engine.engine.sse.SseEventHub;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
@@ -19,30 +22,23 @@ import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * 执行服务实现：读定义 → 建执行记录 → 调度 → 落库收尾。
+ * 执行服务实现：建执行记录 → 异步调度（后台线程池）→ 落库收尾 + 事件推送。
  *
- * <p><b>本类解决的核心问题</b>：{@link DagScheduler} 完全不认识数据库，
- * 它跑完只会在内存里留一个终态。要让「这次执行」在库里留下痕迹，必须有人在旁边看着 ——
- * 本类就是那个「看着的人」，通过实现 {@link ExecutionListener} 把节点状态变化写进库。
+ * <p><b>M2-B 相对 M1/M2-A 的三点变化</b>：
+ * <ol>
+ *   <li><b>异步化</b>：{@link #startExecution} 插完 RUNNING 记录后立刻返回 executionId，
+ *       真正跑图交给 {@code schedulerPool}。HTTP 不再阻塞几十秒。</li>
+ *   <li><b>事件推送</b>：给调度挂一个 {@link EventPublishingListener}，把节点/执行状态变化
+ *       丢给 {@link SseEventHub}，前端实时可见。</li>
+ *   <li><b>线程安全修正</b>：第一个失败原因改用 {@link AtomicReference}（M2-A 并行下原 String 字段有竞态）。</li>
+ * </ol>
  *
- * <p><b>落库时机（三处，缺一处库里就会留下错误状态）</b>：
- * <table border="1">
- *   <tr><th>时机</th><th>写入什么</th><th>漏了会怎样</th></tr>
- *   <tr><td>调度前</td><td>1 条 {@code workflow_executions}(RUNNING) + N 条 {@code node_executions}(PENDING)</td>
- *       <td>没有执行记录，历史查不到</td></tr>
- *   <tr><td>节点开始/结束</td><td>UPDATE 节点记录为 RUNNING / 终态</td>
- *       <td>库里看不到进度，永远停在 PENDING</td></tr>
- *   <tr><td>调度后（含异常路径）</td><td>UPDATE 执行记录为终态 + finishedAt + durationMs</td>
- *       <td>库里留下永远 RUNNING 的记录（状态黑洞）</td></tr>
- * </table>
- *
- * <p><b>为什么整个方法不加 {@code @Transactional}</b>：
- * 一次执行包含真实的 LLM 调用，可能持续几十秒甚至更久。若整段包在一个事务里，
- * 数据库连接会被长期占用，且「执行到一半时的进度」对其它连接不可见。
- * 执行记录属于<b>审计流水</b>，它的语义是「发生过什么就记什么」，天然不适合回滚 ——
- * 失败也应该留下痕迹。因此每步各自提交。
+ * <p><b>为什么整体不加 {@code @Transactional}</b>：同 M1 的理由——执行是长流程审计流水，
+ * 每步各自提交；且现在是异步线程执行，@Transactional 也无法跨线程。
  */
 @Slf4j
 @Service
@@ -55,18 +51,18 @@ public class ExecutionServiceImpl implements ExecutionService {
     private final NodeExecutionMapper nodeExecutionMapper;
     private final DagScheduler scheduler;
     private final ObjectMapper objectMapper;
+    private final ExecutorService schedulerPool;   // ★ M2-B：执行异步化
+    private final SseEventHub hub;                 // ★ M2-B：事件推送
 
-    /**
-     * 构造器注入。七个依赖全部是 final，装配后不可变 —— 比字段注入更安全，
-     * 也让「本类需要什么」一眼可见。
-     */
     public ExecutionServiceImpl(WorkflowDefinitionMapper definitionMapper,
                                 WorkflowNodeMapper nodeMapper,
                                 WorkflowEdgeMapper edgeMapper,
                                 WorkflowExecutionMapper executionMapper,
                                 NodeExecutionMapper nodeExecutionMapper,
                                 DagScheduler scheduler,
-                                ObjectMapper objectMapper) {
+                                ObjectMapper objectMapper,
+                                ExecutorService schedulerPool,
+                                SseEventHub hub) {
         this.definitionMapper = definitionMapper;
         this.nodeMapper = nodeMapper;
         this.edgeMapper = edgeMapper;
@@ -74,24 +70,20 @@ public class ExecutionServiceImpl implements ExecutionService {
         this.nodeExecutionMapper = nodeExecutionMapper;
         this.scheduler = scheduler;
         this.objectMapper = objectMapper;
+        this.schedulerPool = schedulerPool;
+        this.hub = hub;
     }
 
     @Override
     public Long startExecution(Long workflowId, Map<String, Object> input) {
-        // ===== 第 1 步：入参校验 =====
+        // ===== 第 1~3 步：校验 + 读定义 + 读节点/边（与 M1 一致，不变）=====
         if (workflowId == null) {
             throw new IllegalArgumentException("workflowId 不能为 null");
         }
-
-        // ===== 第 2 步：读工作流定义 =====
-        // 定义不存在就直接抛。这是「调用方用错了」，不是「执行失败」——
-        // 所以抛异常而不是返回一个失败的 executionId。
         WorkflowDefinition definition = definitionMapper.selectById(workflowId);
         if (definition == null) {
             throw new IllegalArgumentException("工作流不存在：id=" + workflowId);
         }
-
-        // ===== 第 3 步：读节点与边 =====
         List<WorkflowNode> nodes = nodeMapper.selectList(
                 Wrappers.<WorkflowNode>lambdaQuery().eq(WorkflowNode::getWorkflowId, workflowId));
         if (nodes.isEmpty()) {
@@ -101,86 +93,123 @@ public class ExecutionServiceImpl implements ExecutionService {
                 Wrappers.<WorkflowEdge>lambdaQuery().eq(WorkflowEdge::getWorkflowId, workflowId));
 
         // ===== 第 4 步：建执行记录（RUNNING）=====
-        // 状态直接给 RUNNING：本方法同步执行，插入后立刻开始跑，中间不存在空窗。
         WorkflowExecution execution = new WorkflowExecution();
         execution.setWorkflowId(workflowId);
         execution.setStatus(NodeStatus.RUNNING.name());
         execution.setInput(toJson(input));
         execution.setStartedAt(LocalDateTime.now());
         executionMapper.insert(execution);
-
-        // insert 之后 MP 会把自增主键回填到实体上，直接取 id。
         Long executionId = execution.getId();
 
-        // ===== 第 5 步：为每个节点预建一条明细（PENDING）=====
-        // 预建而不是「节点开始跑时再插入」：
-        //  ① 监听器只做 UPDATE，不关心 INSERT；
-        //  ② 执行一开始库里就能看到「这次执行一共有哪些节点」。
+        // ===== 第 5 步：为每个节点预建明细（PENDING），与 M1 一致 =====
         Map<String, Long> nodeExecIds = new HashMap<>(nodes.size());
         for (WorkflowNode node : nodes) {
             NodeExecution record = new NodeExecution();
             record.setExecutionId(executionId);
             record.setNodeId(node.getId());
             record.setNodeKey(node.getNodeKey());
-            record.setNodeType(node.getNodeType());   // 类型快照
+            record.setNodeType(node.getNodeType());
             record.setStatus(NodeStatus.PENDING.name());
-            record.setRetryCount(0);                  // M1 不重试
+            record.setRetryCount(0);
             nodeExecutionMapper.insert(record);
             nodeExecIds.put(node.getNodeKey(), record.getId());
         }
 
-        // ===== 第 6 步：调度 =====
-        RecordingListener listener = new RecordingListener(nodeExecIds);
+        // ===== 第 6 步（★ M2-B 改）：把「调度 + 收尾」整体丢后台线程池 =====
+        // 关键：这里是【唯一】从请求线程移交到工作线程的边界。
+        // 之后所有事（LLM 调用、落库、发事件）都在 workflow-scheduler-N 线程里发生。
+        RecordingListener recording = new RecordingListener(nodeExecIds);
+        EventPublishingListener listener = new EventPublishingListener(recording, executionId, nodes, hub);
         ExecutionContext ctx = new ExecutionContext(input == null ? Map.of() : input);
 
-        NodeStatus finalStatus;
-        try {
-            finalStatus = scheduler.schedule(nodes, edges, ctx, listener);
+        schedulerPool.submit(() -> runAsync(execution, nodes, edges, ctx, listener, recording));
 
-        } catch (RuntimeException e) {
-            // 这条 catch 不能省。schedule 抛异常只有两种可能：
-            //   ① 调用方给的图不合法（有环 / 边指向不存在的节点 / 类型没执行器）
-            //   ② 参数为 null
-            // 都是「根本没跑起来」。但第 4 步已插入一条 RUNNING 记录 ——
-            // 不收尾的话，库里就留下一条永远 RUNNING 的记录。
-            log.warn("工作流调度失败，执行记录将收尾为 FAILED：executionId={}", executionId, e);
-            cancelPendingDetails(executionId);
-            finish(execution, ctx, nodes, NodeStatus.FAILED, e.getMessage());
-            throw e;
-        }
-
-        // ===== 第 7 步：正常收尾 =====
-        // 失败原因从监听器取 —— 它记录了第一个失败节点，比 schedule 的返回值更有信息量。
-        finish(execution, ctx, nodes, finalStatus, listener.firstErrorMessage());
-        log.info("工作流执行结束：executionId={}, status={}, 耗时={}ms",
-                executionId, finalStatus, execution.getDurationMs());
+        // ★ 立刻返回：HTTP 请求在这里就结束了，前端马上拿到 executionId 去连 SSE。
+        log.info("工作流执行已提交后台：executionId={}, workflowId={}", executionId, workflowId);
         return executionId;
     }
 
     /**
-     * 收尾：把执行记录更新成终态。
+     * 后台线程里真正跑执行：调度 → 收尾 → 兜底异常。
+     *
+     * <p><b>为什么单独抽方法</b>：lambda 里塞这么大一坨难读；抽出来还能写清楚的 Javadoc，
+     * 且异常边界独立、便于排查。
      */
+    private void runAsync(WorkflowExecution execution, List<WorkflowNode> nodes, List<WorkflowEdge> edges,
+                          ExecutionContext ctx, ExecutionListener listener, RecordingListener recording) {
+        Long executionId = execution.getId();
+        NodeStatus finalStatus;
+        try {
+            // 执行开始事件（RUNNING）—— 前端据此点亮「整体进度条」。
+            listener.onExecutionStart(executionId, NodeStatus.RUNNING);
+
+            finalStatus = scheduler.schedule(nodes, edges, ctx, listener);
+
+        } catch (RuntimeException e) {
+            // 图不合法 / 参数错：根本没跑起来。收尾成 FAILED 并推执行失败事件。
+            log.warn("工作流调度失败：executionId={}", executionId, e);
+            cancelPendingDetails(executionId);
+            finish(execution, ctx, nodes, NodeStatus.FAILED, e.getMessage());
+            listener.onExecutionFinish(executionId, NodeStatus.FAILED, null, e.getMessage());
+            return;
+        }
+
+        // 正常收尾（成功或「跑完但失败」）
+        finish(execution, ctx, nodes, finalStatus, recording.firstErrorMessage());
+        listener.onExecutionFinish(executionId, finalStatus, recording.firstFailedNodeKey(),
+                recording.firstErrorMessage());
+        log.info("工作流执行结束：executionId={}, status={}, 耗时={}ms",
+                executionId, finalStatus, execution.getDurationMs());
+    }
+
+    // ---------- 以下 finish / cancelPendingDetails / toJsonColumn / toJson 与 M1 完全一致，不变 ----------
+
+    @Override
+    public WorkflowExecution getExecution(Long executionId) {
+        return executionId == null ? null : executionMapper.selectById(executionId);
+    }
+
+    @Override
+    public List<WorkflowExecution> listExecutions(Long workflowId, int page, int size) {
+        // MP 分页需要 Page 对象；这里直接用它自带的分页插件（MybatisPlusConfig 已注册拦截器）。
+        // 为保持接口简单，page/size 从 1 起步。
+        com.baomidou.mybatisplus.extension.plugins.pagination.Page<WorkflowExecution> p =
+                new com.baomidou.mybatisplus.extension.plugins.pagination.Page<>(page, size);
+        return executionMapper.selectPage(p,
+                Wrappers.<WorkflowExecution>lambdaQuery()
+                        .eq(WorkflowExecution::getWorkflowId, workflowId)
+                        .orderByDesc(WorkflowExecution::getStartedAt)).getRecords();
+    }
+
+    @Override
+    public void cancel(Long executionId) {
+        // M2 阶段「取消」= 把还没轮到的 PENDING 明细标 CANCELLED + 执行记录标 CANCELLED。
+        // 正在跑的节点不打断（打断运行中线程是 M3 的取消传播）。
+        cancelPendingDetails(executionId);
+        WorkflowExecution update = new WorkflowExecution();
+        update.setId(executionId);
+        update.setStatus(NodeStatus.CANCELLED.name());
+        update.setFinishedAt(LocalDateTime.now());
+        executionMapper.updateById(update);
+        hub.broadcastExecutionStatus(new ExecutionStatusEvent(executionId,
+                NodeStatus.CANCELLED.name(), null, "用户取消", System.currentTimeMillis()));
+    }
+
     private void finish(WorkflowExecution execution, ExecutionContext ctx, List<WorkflowNode> nodes,
                         NodeStatus status, String errorMessage) {
         LocalDateTime now = LocalDateTime.now();
-
-        // 只 set 需要改的字段，其余留 null —— MP 的 updateById 默认只更新非 null 字段。
         execution.setStatus(status.name());
         execution.setErrorMessage(errorMessage);
         execution.setFinishedAt(now);
         if (execution.getStartedAt() != null) {
             execution.setDurationMs((int) Duration.between(execution.getStartedAt(), now).toMillis());
         }
-
-        // 最终输出取 END 节点的输出 —— END 是整条链路的出口。
-        // 刻意用显式循环而不是 stream：stream 中间操作惰性，异常堆栈指向终端操作那行，看不出哪一步炸的。
         String output = null;
         for (WorkflowNode node : nodes) {
             if (!NodeType.END.name().equals(node.getNodeType())) {
                 continue;
             }
             String endKey = node.getNodeKey();
-            // 防 ConcurrentHashMap.get(null) 抛 NPE。
             NodeResult endResult = endKey == null ? null : ctx.getOutput(endKey);
             if (endResult != null) {
                 output = endResult.output();
@@ -188,17 +217,9 @@ public class ExecutionServiceImpl implements ExecutionService {
             }
         }
         execution.setOutput(toJsonColumn(output));
-
         executionMapper.updateById(execution);
     }
 
-    /**
-     * 把某次执行里所有仍是 {@code PENDING} 的节点明细统一标为 {@code CANCELLED}。
-     *
-     * <p>{@link DagScheduler} 正常返回 FAILED 时，已通过监听器把没轮到的节点标成 CANCELLED；
-     * 但如果它直接抛异常（图有环、边指向不存在的节点、某类型没执行器），监听器一次都不会被触发，
-     * 库里这些明细会全是 PENDING —— 状态看起来像「还在排队」，实际这次执行已经失败了。
-     */
     private void cancelPendingDetails(Long executionId) {
         NodeExecution update = new NodeExecution();
         update.setStatus(NodeStatus.CANCELLED.name());
@@ -206,39 +227,21 @@ public class ExecutionServiceImpl implements ExecutionService {
         nodeExecutionMapper.update(update,
                 Wrappers.<NodeExecution>lambdaUpdate()
                         .eq(NodeExecution::getExecutionId, executionId)
-                        // 必须带这个条件：只动 PENDING 的，无差别覆盖会把已成功的记录改坏。
                         .eq(NodeExecution::getStatus, NodeStatus.PENDING.name()));
     }
 
-    /**
-     * 把「节点产出的纯文本」转换成 JSON 列能接受的合法 JSON 值。
-     *
-     * <p>{@code node_executions.output} 与 {@code workflow_executions.output} 列类型是 MySQL 的
-     * {@code JSON}，不是文本列。节点产出（尤其 LLM 回复）是普通字符串，直接写会被数据库拒收：
-     * <pre>
-     * Data truncation: Invalid JSON text: "Invalid value." at position 1 in value for column 'node_executions.output'
-     * </pre>
-     *
-     * <p>策略：能当 JSON 用就当 JSON（原样存，保留结构），不能就包成 JSON 字符串。
-     */
     private String toJsonColumn(String raw) {
         if (raw == null) {
             return null;
         }
         try {
-            objectMapper.readTree(raw);   // 能解析 → 本身就是合法 JSON
+            objectMapper.readTree(raw);
             return raw;
         } catch (Exception e) {
-            return toJson(raw);           // 纯文本 → 包成 JSON 字符串
+            return toJson(raw);
         }
     }
 
-    /**
-     * 把对象序列化成 JSON 字符串，供 JSON 列存储。
-     *
-     * <p>Jackson 3 的 {@code writeValueAsString} 抛非受检异常，但捕获后包成
-     * {@code IllegalArgumentException} 能让错误语义更清楚。
-     */
     private String toJson(Object value) {
         if (value == null) {
             return null;
@@ -251,45 +254,34 @@ public class ExecutionServiceImpl implements ExecutionService {
     }
 
     /**
-     * 落库监听器：把调度器广播的节点状态变化写进 {@code node_executions}。
+     * 落库监听器（M1 起）—— 只负责把节点状态写进 {@code node_executions}。
      *
-     * <p>写成内部类而不是独立 Bean：它必须绑定「这一次执行」的
-     * {@code nodeKey → 明细 id} 映射，状态天然属于调用而非应用。
+     * <p>★ M2-B 修改：第一个失败原因从普通 String 改成 {@link AtomicReference}。
+     * 原因：M2-A 起层内并行，两个节点可能同时失败同时写该字段（数据竞争）；
+     * 另外还记下第一个失败节点的 key，供执行失败事件带上 {@code errorNode}。
      */
     private class RecordingListener implements ExecutionListener {
-
-        /** nodeKey → node_executions.id，由 {@link #startExecution} 预建时填好。 */
         private final Map<String, Long> nodeExecIds;
-
-        /** nodeKey → 该节点开始执行的时刻，用于算单节点耗时。 */
         private final Map<String, LocalDateTime> startedAt = new HashMap<>();
-
-        /**
-         * 第一个失败节点的错误描述，供工作流级记录使用。
-         *
-         * <p>M1 是串行调度，只有一个线程写它，不加同步也安全。
-         * M2 改层内并行后必须加同步。
-         */
-        private String firstErrorMessage;
+        private final AtomicReference<String> firstErrorMessage = new AtomicReference<>();
+        private final AtomicReference<String> firstFailedNodeKey = new AtomicReference<>();
 
         RecordingListener(Map<String, Long> nodeExecIds) {
             this.nodeExecIds = nodeExecIds;
         }
 
-        /**
-         * 供 {@link #startExecution} 收尾时读取失败原因。
-         *
-         * @return 形如「节点 [llm_1] 失败：xxx」；全部成功时返回 null
-         */
         String firstErrorMessage() {
-            return firstErrorMessage;
+            return firstErrorMessage.get();
+        }
+
+        String firstFailedNodeKey() {
+            return firstFailedNodeKey.get();
         }
 
         @Override
         public void onNodeStart(String nodeKey) {
             LocalDateTime now = LocalDateTime.now();
             startedAt.put(nodeKey, now);
-
             NodeExecution update = new NodeExecution();
             update.setId(nodeExecIds.get(nodeKey));
             update.setStatus(NodeStatus.RUNNING.name());
@@ -301,7 +293,6 @@ public class ExecutionServiceImpl implements ExecutionService {
         public void onNodeFinish(String nodeKey, NodeStatus status, String output, String errorMessage) {
             LocalDateTime now = LocalDateTime.now();
             LocalDateTime begin = startedAt.get(nodeKey);
-
             NodeExecution update = new NodeExecution();
             update.setId(nodeExecIds.get(nodeKey));
             update.setStatus(status.name());
@@ -313,10 +304,66 @@ public class ExecutionServiceImpl implements ExecutionService {
             }
             nodeExecutionMapper.updateById(update);
 
-            // 只记第一个失败节点：快速失败策略下，第一个失败就是整条链路中断的原因。
-            if (status == NodeStatus.FAILED && firstErrorMessage == null) {
-                firstErrorMessage = "节点 [" + nodeKey + "] 失败：" + errorMessage;
+            if (status == NodeStatus.FAILED) {
+                // compareAndSet 保证「只有第一个」写成功，其余并发失败的写入自动失败 → 无锁线程安全。
+                if (firstErrorMessage.compareAndSet(null, "节点 [" + nodeKey + "] 失败：" + errorMessage)) {
+                    firstFailedNodeKey.compareAndSet(null, nodeKey);
+                }
             }
+        }
+    }
+
+    /**
+     * ★ M2-B 新增：事件转发监听器 —— 装饰器模式。
+     *
+     * <p>它把每个回调「先交给落库监听器（delegate），再翻译成事件丢给 Hub」。
+     * 这样落库和推送互不干扰：落库失败会照常抛（会被 DagScheduler 的 notify 吞掉并 log），
+     * 推送失败在 Hub 内部已处理（断开的订阅者被移除），都不影响引擎继续跑。
+     */
+    private static class EventPublishingListener implements ExecutionListener {
+        private final ExecutionListener delegate;   // 落库监听器
+        private final Long executionId;
+        private final Map<String, String> nodeTypeByKey;
+        private final SseEventHub hub;
+
+        EventPublishingListener(ExecutionListener delegate, Long executionId,
+                                List<WorkflowNode> nodes, SseEventHub hub) {
+            this.delegate = delegate;
+            this.executionId = executionId;
+            this.hub = hub;
+            // 预先把 nodeKey → nodeType 建好，事件里要带 nodeType（前端按类型上色）。
+            Map<String, String> map = new HashMap<>();
+            for (WorkflowNode n : nodes) {
+                map.put(n.getNodeKey(), n.getNodeType());
+            }
+            this.nodeTypeByKey = map;
+        }
+
+        @Override
+        public void onNodeStart(String nodeKey) {
+            delegate.onNodeStart(nodeKey);
+            hub.broadcastNodeStatus(new NodeStatusEvent(executionId, nodeKey,
+                    nodeTypeByKey.get(nodeKey), NodeStatus.RUNNING.name(), null, System.currentTimeMillis()));
+        }
+
+        @Override
+        public void onNodeFinish(String nodeKey, NodeStatus status, String output, String errorMessage) {
+            delegate.onNodeFinish(nodeKey, status, output, errorMessage);
+            hub.broadcastNodeStatus(new NodeStatusEvent(executionId, nodeKey,
+                    nodeTypeByKey.get(nodeKey), status.name(), null, System.currentTimeMillis()));
+        }
+
+        @Override
+        public void onExecutionStart(Long executionId, NodeStatus status) {
+            // 执行开始：这个事件只能从这里发（落库监听器不管执行级）。
+            hub.broadcastExecutionStatus(new ExecutionStatusEvent(executionId, status.name(),
+                    null, null, System.currentTimeMillis()));
+        }
+
+        @Override
+        public void onExecutionFinish(Long executionId, NodeStatus status, String errorNode, String errorMessage) {
+            hub.broadcastExecutionStatus(new ExecutionStatusEvent(executionId, status.name(),
+                    errorNode, errorMessage, System.currentTimeMillis()));
         }
     }
 }
