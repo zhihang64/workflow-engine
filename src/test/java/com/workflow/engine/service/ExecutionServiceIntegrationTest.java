@@ -41,7 +41,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 这也意味着本类可以在同一个库上反复跑而不用清库。
  */
 @SpringBootTest
-@Transactional
 class ExecutionServiceIntegrationTest {
 
     @Autowired
@@ -62,15 +61,44 @@ class ExecutionServiceIntegrationTest {
     @Autowired
     private NodeExecutionMapper nodeExecutionMapper;
 
+    /**
+     * 本测试建过的工作流 id 集合，供 {@link #cleanup()} 在 @AfterEach 里精确删除。
+     *
+     * <p><b>为什么不再用 {@code @Transactional} 回滚</b>：M2-B 起 {@code startExecution} 是<b>异步</b>的，
+     * 节点在另一个线程用另一个数据库连接执行。若测试方法仍包在 {@code @Transactional} 里，它插入的
+     * 工作流定义/节点/边对异步线程是不可见的（未提交），异步执行会读不到数据卡住或失败 —— 这正是
+     * 「测试挂 5 秒后超时」的根因。所以改为<b>不用事务</b>：造的数据真提交、异步线程能看见，
+     * 测试结束后由 cleanup() 手动删干净，不留垃圾。
+     */
+    private final java.util.Set<Long> createdWorkflowIds = new java.util.HashSet<>();
+
+    /** 每个测试跑完清理本次造的数据（node_execution → execution → edge → node → definition 顺序删）。 */
+    @org.junit.jupiter.api.AfterEach
+    void cleanup() {
+        for (Long wfId : createdWorkflowIds) {
+            // 先删子表 node_execution（子查询依赖 workflow_executions 还在，所以必须在删 execution 之前）
+            nodeExecutionMapper.delete(Wrappers.<NodeExecution>lambdaQuery()
+                    .inSql(NodeExecution::getExecutionId,
+                            "SELECT id FROM workflow_executions WHERE workflow_id = " + wfId));
+            executionMapper.delete(Wrappers.<WorkflowExecution>lambdaQuery()
+                    .eq(WorkflowExecution::getWorkflowId, wfId));
+            edgeMapper.delete(Wrappers.<WorkflowEdge>lambdaQuery().eq(WorkflowEdge::getWorkflowId, wfId));
+            nodeMapper.delete(Wrappers.<WorkflowNode>lambdaQuery().eq(WorkflowNode::getWorkflowId, wfId));
+            definitionMapper.deleteById(wfId);
+        }
+        createdWorkflowIds.clear();
+    }
+
     // ---------- 造数据工具 ----------
 
-    /** 插入一个工作流定义，返回自增 id。 */
+    /** 插入一个工作流定义，返回自增 id（并登记，供清理）。 */
     private Long insertDefinition(String name) {
         WorkflowDefinition def = new WorkflowDefinition();
         def.setName(name);
         def.setStatus("ACTIVE");
         def.setVersion(1);
         definitionMapper.insert(def);
+        createdWorkflowIds.add(def.getId());
         return def.getId();
     }
 
@@ -117,6 +145,36 @@ class ExecutionServiceIntegrationTest {
         return wfId;
     }
 
+    /**
+     * 等待某次执行进入终态（SUCCESS/FAILED/CANCELLED）再返回。
+     *
+     * <p><b>为什么需要它</b>：M2-B 把 {@code startExecution} 改成了<b>异步</b> ——
+     * 它插入 PENDING 记录、把任务丢进线程池就立即返回 executionId，真正的节点执行在别的线程跑。
+     * 而 M1 时代写的这几个落库测试是「调用后立刻查库断言终态」的同步假设，异步化后就必然读到
+     * 中间态 RUNNING/PENDING。这里用轮询把测试重新对齐到异步语义：最多等 5 秒（每 20ms 查一次），
+     * 一旦到了终态就停，超时直接失败并带上最后一次读到的状态，方便排查。
+     *
+     * @param executionId 目标执行 id
+     * @return 进入终态后的 execution 记录
+     */
+    private WorkflowExecution awaitTerminal(Long executionId) {
+        long deadline = System.currentTimeMillis() + 5_000L;
+        WorkflowExecution last = null;
+        while (System.currentTimeMillis() < deadline) {
+            last = executionMapper.selectById(executionId);
+            if (last != null && NodeStatus.valueOf(last.getStatus()).isCompleted()) {
+                return last;
+            }
+            try {
+                Thread.sleep(20L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("等待执行终态时被中断", e);
+            }
+        }
+        throw new AssertionError("执行在 5 秒内未进入终态，最后状态=" + (last == null ? "null" : last.getStatus()));
+    }
+
     // ---------- 测试 ----------
 
     /**
@@ -133,8 +191,8 @@ class ExecutionServiceIntegrationTest {
         // ① 返回了一个有效 executionId
         assertThat(executionId).isNotNull().isPositive();
 
-        // ② 从库里重新查出来核对（不复用内存对象，验证真的落进了库）
-        WorkflowExecution saved = executionMapper.selectById(executionId);
+        // ② 等异步执行进入终态后，从库里重新查出来核对（不复用内存对象，验证真的落进了库）
+        WorkflowExecution saved = awaitTerminal(executionId);
         assertThat(saved).isNotNull();
         assertThat(saved.getWorkflowId()).isEqualTo(wfId);
         assertThat(saved.getStatus()).isEqualTo(NodeStatus.SUCCESS.name());
@@ -158,6 +216,9 @@ class ExecutionServiceIntegrationTest {
     void eachNodeShouldHaveOneDetailRowInSuccessState() {
         Long wfId = buildStraightLineWorkflow();
         Long executionId = executionService.startExecution(wfId, Map.of());
+
+        // 等异步执行跑完，再查节点明细
+        awaitTerminal(executionId);
 
         List<NodeExecution> details = nodeExecutionMapper.selectList(
                 Wrappers.<NodeExecution>lambdaQuery()
@@ -205,8 +266,8 @@ class ExecutionServiceIntegrationTest {
 
         Long executionId = executionService.startExecution(wfId, Map.of());
 
-        // ① execution 落库为 FAILED，且有失败原因
-        WorkflowExecution saved = executionMapper.selectById(executionId);
+        // ① 等异步执行进入终态：execution 落库为 FAILED，且有失败原因
+        WorkflowExecution saved = awaitTerminal(executionId);
         assertThat(saved).isNotNull();
         assertThat(saved.getStatus()).isEqualTo(NodeStatus.FAILED.name());
         assertThat(saved.getErrorMessage()).isNotBlank();

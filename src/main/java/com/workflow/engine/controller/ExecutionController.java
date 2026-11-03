@@ -59,16 +59,19 @@ public class ExecutionController {
         return executionService.listExecutions(workflowId,page,size);
     }
 
-    @PostMapping("/{id}/cancel")
-    public ResponseEntity<Void> cancel(@PathVariable long id){
-        executionService.cancel(id);
-        return ResponseEntity.status(HttpStatus.ACCEPTED).build();
-    }
-
     @GetMapping(value = "/{id}/events",produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter events(@PathVariable long id){
         return hub.subscribe(id,0L);
     }
 
     public record StartRequest(Long workflowId,Map<String,Object> input){}
+
+    @PostMapping("/{id}/cancel")
+    public ResponseEntity<?> cancel(@PathVariable Long id){
+        boolean triggered = executionService.cancelExecution(id);
+        if (!triggered){
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message","执行已结束或不存在，无法取消","executionId",id));
+        }
+        return ResponseEntity.accepted().body(Map.of("executionId",id,"status","CANCELED"));
+    }
 }

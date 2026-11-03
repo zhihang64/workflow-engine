@@ -14,4 +14,6 @@ public interface ExecutionService {
 
 
     void cancel(Long executionId);
+
+    boolean cancelExecution(Long executionId);
 }

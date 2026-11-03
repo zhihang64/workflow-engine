@@ -6,6 +6,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -171,5 +172,19 @@ public class ExecutionContext {
         // 漏了这句 → 最后一个占位符之后的内容会全部丢失（且不一定被测试发现）
         matcher.appendTail(sb);
         return sb.toString();
+    }
+
+    private final AtomicBoolean cancelled = new AtomicBoolean(false);
+    /**
+     * 请求取消本次执行。
+     *
+     * @return 首次取消返回 {@code true}；重复取消返回 {@code false}（幂等）
+     */
+    public boolean cancel() {
+        return cancelled.compareAndSet(false, true);
+    }
+
+    public boolean isCancelled() {
+        return cancelled.get();
     }
 }

@@ -123,3 +123,12 @@ llm:
   # ⚠️ 注意不要用 @ConditionalOnMissingBean 来实现这个开关 ——
   #    它用在 @Component 上会把自己也算进判断，导致两个实现都不注册（实测踩过，详见 StubLlmClient 注释）。
   stub-enabled: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: always

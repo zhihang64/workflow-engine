@@ -1,6 +1,7 @@
 package com.workflow.engine.engine;
 
 import com.workflow.engine.model.NodeResult;
+import com.workflow.engine.model.entity.NodeExecution;
 import com.workflow.engine.model.entity.WorkflowEdge;
 import com.workflow.engine.model.entity.WorkflowNode;
 import com.workflow.engine.model.enums.NodeStatus;
@@ -222,8 +223,12 @@ public class DagScheduler {
 
                 for (String nodeKey : level) {
                     WorkflowNode node = nodeByKey.get(nodeKey);
-                    futures.add(nodePool.submit(() -> {runNode(node,ctx,effective);
-                    finished.add(nodeKey);
+                    futures.add(nodePool.submit(() -> {
+                        if (ctx.isCancelled()){
+                            throw new CancellationRequestedException("执行已被取消，跳过节点:"+nodeKey);
+                        }
+                        runNode(node,ctx,effective);
+                        finished.add(nodeKey);
                     }));
 
                 }
@@ -232,12 +237,15 @@ public class DagScheduler {
                         f.get();
                     } catch (ExecutionException e) {
                         Throwable cause = e.getCause();
+                        // 取消请求：直接抛出去，让外层 catch 收尾为 CANCELLED（不能包成 NodeExecutionException，
+                        // 否则会被当成普通失败 → 返回 FAILED）。
+                        if (cause instanceof CancellationRequestedException cre) {
+                            throw cre;
+                        }
                         if (cause instanceof NodeExecutionException nee) {
                             throw nee;
                         }
-
                         throw new NodeExecutionException(null,"并行执行节点时发生未预期异常",cause);
-
                     }catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         throw new NodeExecutionException(null,"等待并行节点完成时被中断",e);
@@ -246,7 +254,14 @@ public class DagScheduler {
             }
             return NodeStatus.SUCCESS;
 
-        } catch (NodeExecutionException e) {
+        }catch (CancellationRequestedException cre) {
+            List<String> remaining = all.stream()
+                    .filter(k -> !finished.contains(k))
+                    .toList();
+            cancelRemaining(remaining,ctx,effective);
+            return NodeStatus.CANCELLED;
+        }
+        catch (NodeExecutionException e) {
             // 快速失败：中断整条工作流，把「还没轮到」的节点统一标 CANCELLED（不是 FAILED）。
             // 注意 subList 是左闭右开：all.subList(processed, all.size()) 拿到 processed 之后的全部。
 //            List<String> remaining = all.subList(processed, all.size());

@@ -1,10 +1,6 @@
 package com.workflow.engine.model.entity;
 
-import com.baomidou.mybatisplus.annotation.FieldFill;
-import com.baomidou.mybatisplus.annotation.IdType;
-import com.baomidou.mybatisplus.annotation.TableField;
-import com.baomidou.mybatisplus.annotation.TableId;
-import com.baomidou.mybatisplus.annotation.TableName;
+import com.baomidou.mybatisplus.annotation.*;
 import lombok.Data;
 
 import java.time.LocalDateTime;
@@ -108,6 +104,7 @@ public class WorkflowExecution {
      * 更新时 SQL 会自动带上 {@code WHERE version = 旧值}，并把 {@code version + 1}，
      * 靠影响行数判断有没有并发冲突。需要到时候在 {@code MybatisPlusConfig} 里注册拦截器。
      */
+    @Version
     private Integer version;
 
     /**
@@ -118,4 +115,5 @@ public class WorkflowExecution {
      */
     @TableField(fill = FieldFill.INSERT)
     private LocalDateTime createdAt;
+
 }

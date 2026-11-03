@@ -22,6 +22,7 @@ import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -54,6 +55,17 @@ public class ExecutionServiceImpl implements ExecutionService {
     private final ExecutorService schedulerPool;   // ★ M2-B：执行异步化
     private final SseEventHub hub;                 // ★ M2-B：事件推送
 
+    /**
+     * ★ M3：运行中执行的上下文登记表（executionId → ExecutionContext）。
+     *
+     * <p>作用：让 {@link #cancelExecution(Long)} 能跨线程找到正在跑的 {@link ExecutionContext}，
+     * 置位其取消标志，从而让引擎在工作线程的节点边界处协作式退出。
+     * 执行结束（成功/失败/取消）后必须在 finally 里 remove，否则执行对象永远无法回收 → 内存泄漏。
+     *
+     * <p>用 {@link ConcurrentHashMap}：多个请求线程/后台线程会并发读写。
+     */
+    private final Map<Long, ExecutionContext> runningContexts = new ConcurrentHashMap<>();
+
     public ExecutionServiceImpl(WorkflowDefinitionMapper definitionMapper,
                                 WorkflowNodeMapper nodeMapper,
                                 WorkflowEdgeMapper edgeMapper,
@@ -77,6 +89,7 @@ public class ExecutionServiceImpl implements ExecutionService {
     @Override
     public Long startExecution(Long workflowId, Map<String, Object> input) {
         // ===== 第 1~3 步：校验 + 读定义 + 读节点/边（与 M1 一致，不变）=====
+
         if (workflowId == null) {
             throw new IllegalArgumentException("workflowId 不能为 null");
         }
@@ -122,6 +135,8 @@ public class ExecutionServiceImpl implements ExecutionService {
         EventPublishingListener listener = new EventPublishingListener(recording, executionId, nodes, hub);
         ExecutionContext ctx = new ExecutionContext(input == null ? Map.of() : input);
 
+        runningContexts.put(executionId,ctx);
+
         schedulerPool.submit(() -> runAsync(execution, nodes, edges, ctx, listener, recording));
 
         // ★ 立刻返回：HTTP 请求在这里就结束了，前端马上拿到 executionId 去连 SSE。
@@ -146,12 +161,15 @@ public class ExecutionServiceImpl implements ExecutionService {
             finalStatus = scheduler.schedule(nodes, edges, ctx, listener);
 
         } catch (RuntimeException e) {
-            // 图不合法 / 参数错：根本没跑起来。收尾成 FAILED 并推执行失败事件。
+            // 图不合法 / 参数错 / 被取消：没跑完。收尾成 FAILED 并推执行失败事件。
             log.warn("工作流调度失败：executionId={}", executionId, e);
             cancelPendingDetails(executionId);
             finish(execution, ctx, nodes, NodeStatus.FAILED, e.getMessage());
             listener.onExecutionFinish(executionId, NodeStatus.FAILED, null, e.getMessage());
             return;
+        } finally {
+            // ★ M3：无论成功/失败/取消，执行结束都要把上下文从登记表摘掉，防止内存泄漏。
+            runningContexts.remove(executionId);
         }
 
         // 正常收尾（成功或「跑完但失败」）
@@ -193,6 +211,21 @@ public class ExecutionServiceImpl implements ExecutionService {
         executionMapper.updateById(update);
         hub.broadcastExecutionStatus(new ExecutionStatusEvent(executionId,
                 NodeStatus.CANCELLED.name(), null, "用户取消", System.currentTimeMillis()));
+    }
+
+    @Override
+    public boolean cancelExecution(Long executionId) {
+        if (executionId == null) {
+            return false;
+        }
+        ExecutionContext ctx = runningContexts.get(executionId);
+        if (ctx != null) {
+            // 先协作式通知引擎退出（运行中的节点会在下一个边界检查点抛出取消异常）
+            ctx.cancel();
+        }
+        // 再把还没轮到的 PENDING 明细直接标 CANCELLED
+        cancelPendingDetails(executionId);
+        return ctx != null;
     }
 
     private void finish(WorkflowExecution execution, ExecutionContext ctx, List<WorkflowNode> nodes,
@@ -365,5 +398,8 @@ public class ExecutionServiceImpl implements ExecutionService {
             hub.broadcastExecutionStatus(new ExecutionStatusEvent(executionId, status.name(),
                     errorNode, errorMessage, System.currentTimeMillis()));
         }
+
     }
+
+
 }

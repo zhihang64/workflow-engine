@@ -2,6 +2,7 @@ package com.workflow.engine.config;
 
 import com.baomidou.mybatisplus.annotation.DbType;
 import com.baomidou.mybatisplus.extension.plugins.MybatisPlusInterceptor;
+import com.baomidou.mybatisplus.extension.plugins.inner.OptimisticLockerInnerInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.PaginationInnerInterceptor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -45,6 +46,7 @@ public class MybatisPlusConfig {
         // 1. 先建容器（本质是一条拦截器责任链）
         MybatisPlusInterceptor interceptor = new MybatisPlusInterceptor();
         // 2. 往链上挂分页拦截器，并指明"目标数据库是 MySQL"
+        interceptor.addInnerInterceptor(new OptimisticLockerInnerInterceptor());
         interceptor.addInnerInterceptor(new PaginationInnerInterceptor(DbType.MYSQL));
         // 3. 交回给 Spring；MP 的自动配置会把它挂到 SqlSessionFactory 上
         return interceptor;

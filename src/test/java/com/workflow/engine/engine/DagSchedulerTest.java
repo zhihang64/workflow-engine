@@ -642,4 +642,51 @@ class DagSchedulerTest {
         // 断言 3：A 是第 1 层，必定执行且只执行一次
         assertThat(startExec.calls).containsExactly("START");
     }
+
+    /**
+     * 用例 11：取消前置检查 —— 执行开始前 ctx 已被取消，整图应立即返回 CANCELLED 且没有任何节点真跑。
+     *
+     * <p><b>为什么写这个测试</b>：协作式取消的关键在「节点边界检查点」：DagScheduler 在提交
+     * 每个节点任务前检查 {@code ctx.isCancelled()}，为真就抛 {@link CancellationRequestedException}，
+     * 由调度器捕获后把未执行节点标 CANCELLED、整体返回 {@link NodeStatus#CANCELLED}。
+     * 这条路径一旦写歪，容易被包成 {@code NodeExecutionException} 从而返回 FAILED（语义错），
+     * 而 FAILED 与 CANCELLED 对调用方（202 还是 409、是失败还是被取消）意义完全不同，必须锁死。
+     *
+     * <p>断言两点：<b>结果必须是 CANCELLED（不是 FAILED）</b>；<b>所有执行器都没被调用</b>。
+     */
+    @Test
+    @DisplayName("取消：执行前 ctx.cancel()，返回 CANCELLED 且无节点执行")
+    void cancelledBeforeStartShouldNotRunAnyNode() {
+        FakeExecutor startExec = new FakeExecutor(NodeType.START, false);
+        FakeExecutor llmExec   = new FakeExecutor(NodeType.LLM, false);
+        FakeExecutor endExec   = new FakeExecutor(NodeType.END, false);
+
+        DagScheduler scheduler = new DagScheduler(
+                List.of(startExec, llmExec, endExec),
+                java.util.concurrent.Executors.newFixedThreadPool(4));
+
+        // START → LLM → END 直线图
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "start", NodeType.START),
+                node(2L, "llm", NodeType.LLM),
+                node(3L, "end", NodeType.END)
+        );
+        List<WorkflowEdge> edges = List.of(
+                edge(1L, 2L),
+                edge(2L, 3L)
+        );
+
+        // 执行前就先取消
+        ExecutionContext ctx = new ExecutionContext(Map.of());
+        ctx.cancel();
+
+        NodeStatus result = scheduler.schedule(nodes, edges, ctx);
+
+        // 断言 1：整体是 CANCELLED 而不是 FAILED（这是取消语义正确性的核心）
+        assertThat(result).isEqualTo(NodeStatus.CANCELLED);
+        // 断言 2：没有任何节点真正执行（前置检查拦在任务提交处）
+        assertThat(startExec.calls).isEmpty();
+        assertThat(llmExec.calls).isEmpty();
+        assertThat(endExec.calls).isEmpty();
+    }
 }
