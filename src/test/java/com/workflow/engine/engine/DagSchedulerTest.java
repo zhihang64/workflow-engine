@@ -108,6 +108,43 @@ class DagSchedulerTest {
         return e;
     }
 
+    /**
+     * 造一条「带端口」的边：条件分支节点用它标出该边属于 {@code true} 还是 {@code false} 分支。
+     *
+     * @param sourceId   起点主键（条件节点）
+     * @param targetId   终点主键
+     * @param sourcePort 端口名（"true" 或 "false"）
+     */
+    static WorkflowEdge edge(long sourceId, long targetId, String sourcePort) {
+        WorkflowEdge e = edge(sourceId, targetId);
+        e.setSourcePort(sourcePort);
+        return e;
+    }
+
+    /**
+     * 假条件执行器：把输入原样当作分支值输出（"true"/"false"）。
+     *
+     * <p>与 {@link FakeExecutor} 的区别：FakeExecutor 输出 {@code "out(...)"}，用不上；
+     * 条件路由判的是「输出字符串 == 端口名」，所以这里直接输出输入串（测试里会传 "true"/"false"）。
+     * 条件节点的 config 会被 render 后作为 execute 的 input，因此测试中把条件节点 config 设为
+     * {@code "true"} 或 {@code "false"} 即可控制走哪条分支。
+     */
+    static class FakeConditionExecutor implements NodeExecutor {
+        final List<String> calls = new ArrayList<>();
+
+        @Override
+        public NodeType type() {
+            return NodeType.CONDITION;
+        }
+
+        @Override
+        public NodeResult execute(String input) {
+            calls.add(input);
+            String branch = (input == null) ? "false" : input.trim();
+            return NodeResult.success(branch, 1L);
+        }
+    }
+
     // ==================================================================================
     // 用例 1：直线图 happy path —— 这是 M1 的 DoD
     // ==================================================================================
@@ -688,5 +725,159 @@ class DagSchedulerTest {
         assertThat(startExec.calls).isEmpty();
         assertThat(llmExec.calls).isEmpty();
         assertThat(endExec.calls).isEmpty();
+    }
+
+    // ==================================================================================
+    // 用例 12 / 13：条件路由（M3 条件分支 SKIPPED 传播）
+    // ==================================================================================
+
+    /**
+     * 用例 12：条件为 true —— true 分支执行，false 分支及其下游被标 SKIPPED 且不执行。
+     *
+     * <p><b>图结构</b>（条件节点的两条出边靠 sourcePort 区分）：
+     * <pre>
+     *   START → COND
+     *   COND --("true")-->  T_LLM  → END_T
+     *   COND --("false")--> F_LLM  → END_F
+     * </pre>
+     * COND 的 config 设为 "true"，执行后输出 "true"，命中 true 分支。
+     *
+     * <p><b>为什么写这个测试</b>：条件路由最容易错的地方是「没命中的分支被静默忽略」——
+     * 两条分支全跑（LLM 白花钱）或全不跑（下游拿不到数据）。必须验证：
+     * true 侧真执行、false 侧**根本不执行**（执行器 calls 为空，不是执行了再丢弃）。
+     */
+    @Test
+    @DisplayName("条件路由：条件为 true，走 true 分支，false 分支整条被跳过不执行")
+    void conditionTrueShouldSkipFalseBranch() {
+        FakeExecutor startExec = new FakeExecutor(NodeType.START, false);
+        FakeExecutor tLlm = new FakeExecutor(NodeType.LLM, false);   // true 分支：用 LLM 类型
+        FakeExecutor fHttp = new FakeExecutor(NodeType.HTTP, false); // false 分支：用 HTTP 类型（避免同类型重复注册）
+        FakeConditionExecutor condExec = new FakeConditionExecutor();
+
+        DagScheduler scheduler = new DagScheduler(
+                List.of(startExec, tLlm, fHttp, condExec),
+                java.util.concurrent.Executors.newFixedThreadPool(4));
+
+        // true 分支：START → COND -true-> LLM → END_T；false 分支：COND -false-> HTTP → END_F
+        // 两条分支的末端都必须回到 END，但 END 类型只能注册一个执行器，所以两条分支共用同一个
+        // END 执行器会与「同一 NodeType 只能一个执行器」的约束冲突；因此这里只验证分支节点本身
+        // 是否执行（LLM vs HTTP），并把分支节点直接作为图的叶子（不再接 END），足以证明路由正确。
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "start", NodeType.START),
+                condNode(2L, "cond", "true"),          // 条件节点 config = "true"
+                node(3L, "t_llm", NodeType.LLM),
+                node(4L, "f_http", NodeType.HTTP)
+        );
+        List<WorkflowEdge> edges = List.of(
+                edge(1L, 2L),                        // START → COND
+                edge(2L, 3L, "true"),                // COND -true-> t_llm
+                edge(2L, 4L, "false")                // COND -false-> f_http
+        );
+
+        NodeStatus result = scheduler.schedule(nodes, edges, new ExecutionContext(Map.of()));
+
+        // 断言 1：整体成功（跳过分支不算失败）
+        assertThat(result).isEqualTo(NodeStatus.SUCCESS);
+        // 断言 2：true 分支节点真执行了，且只执行一次
+        assertThat(tLlm.calls).containsExactly("LLM");
+        // 断言 3：false 分支节点根本没被调用
+        assertThat(fHttp.calls).isEmpty();
+    }
+
+    /**
+     * 用例 13：条件为 false —— 与用例 12 对称，验证 false 端口命中、true 分支被跳过。
+     *
+     * <p>单测 true 与 false 两个方向都要覆盖：只测一个方向时，很容易出现
+     * 「true/false 比较写反」却仍然被测试放过的情形（比如写成 {@code port != branch} 时，
+     * 一侧恰好通过、另一侧才会暴露）。
+     */
+    @Test
+    @DisplayName("条件路由：条件为 false，走 false 分支，true 分支整条被跳过不执行")
+    void conditionFalseShouldSkipTrueBranch() {
+        FakeExecutor startExec = new FakeExecutor(NodeType.START, false);
+        FakeExecutor tLlm = new FakeExecutor(NodeType.LLM, false);   // true 分支
+        FakeExecutor fHttp = new FakeExecutor(NodeType.HTTP, false); // false 分支
+        FakeConditionExecutor condExec = new FakeConditionExecutor();
+
+        DagScheduler scheduler = new DagScheduler(
+                List.of(startExec, tLlm, fHttp, condExec),
+                java.util.concurrent.Executors.newFixedThreadPool(4));
+
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "start", NodeType.START),
+                condNode(2L, "cond", "false"),         // 条件节点 config = "false"
+                node(3L, "t_llm", NodeType.LLM),
+                node(4L, "f_http", NodeType.HTTP)
+        );
+        List<WorkflowEdge> edges = List.of(
+                edge(1L, 2L),
+                edge(2L, 3L, "true"),
+                edge(2L, 4L, "false")
+        );
+
+        NodeStatus result = scheduler.schedule(nodes, edges, new ExecutionContext(Map.of()));
+
+        assertThat(result).isEqualTo(NodeStatus.SUCCESS);
+        // false 分支执行
+        assertThat(fHttp.calls).containsExactly("HTTP");
+        // true 分支被跳过
+        assertThat(tLlm.calls).isEmpty();
+    }
+
+    /**
+     * 用例 14：条件未命中的分支若还有下游节点，SKIPPED 必须沿出边向下游传播。
+     *
+     * <p><b>为什么单独写</b>：用例 12/13 只验证了「直接子节点」被跳过；而真实图里被跳过的分支
+     * 往往还有更长的链（COND -false-> A -> B -> C）。{@code collectDescendants} 若只标一层，
+     * 下游的 B/C 仍会被执行，造成「本不该发生的 LLM 调用」。这里用一条三节点链锁死递归传播。
+     *
+     * <p>为避免同类型重复注册，true 分支用 LLM，false 分支链用 HTTP →（HTTP 的下游只能再用别的类型）。
+     * 图：START → COND；COND -true-> LLM（叶子）；COND -false-> HTTP -> LLM2 不可行（LLM 已注册）。
+     * 因此改用：COND -false-> HTTP -> END（END 类型单独一个执行器，true 分支不接 END，叶子即可）。
+     */
+    @Test
+    @DisplayName("条件路由：跳过沿下游传播（false 分支链上的下游节点也不执行）")
+    void conditionSkipShouldPropagateToDescendants() {
+        FakeExecutor startExec = new FakeExecutor(NodeType.START, false);
+        FakeExecutor tLlm = new FakeExecutor(NodeType.LLM, false);   // true 分支叶子
+        FakeExecutor fHttp = new FakeExecutor(NodeType.HTTP, false); // false 分支中间节点
+        FakeExecutor fEnd = new FakeExecutor(NodeType.END, false);   // false 分支下游
+        FakeConditionExecutor condExec = new FakeConditionExecutor();
+
+        DagScheduler scheduler = new DagScheduler(
+                List.of(startExec, tLlm, fHttp, fEnd, condExec),
+                java.util.concurrent.Executors.newFixedThreadPool(4));
+
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "start", NodeType.START),
+                condNode(2L, "cond", "true"),          // 走 true 分支
+                node(3L, "t_llm", NodeType.LLM),       // true 分支叶子，应执行
+                node(4L, "f_http", NodeType.HTTP),     // false 分支中间节点，应跳过
+                node(5L, "f_end", NodeType.END)        // false 分支下游，应被传播跳过
+        );
+        List<WorkflowEdge> edges = List.of(
+                edge(1L, 2L),
+                edge(2L, 3L, "true"),
+                edge(2L, 4L, "false"),
+                edge(4L, 5L)                           // f_http → f_end（无端口=普通边，永远接通，但上游被跳过则整条不通）
+        );
+
+        NodeStatus result = scheduler.schedule(nodes, edges, new ExecutionContext(Map.of()));
+
+        assertThat(result).isEqualTo(NodeStatus.SUCCESS);
+        assertThat(tLlm.calls).containsExactly("LLM");
+        assertThat(fHttp.calls).isEmpty();
+        // 关键断言：下游 f_end 也被 SKIPPED 传播拦下，绝不执行
+        assertThat(fEnd.calls).isEmpty();
+    }
+
+    /**
+     * 造一个条件节点实体：config 直接设为分支值（"true"/"false"）。
+     * 调度器会把 config 渲染后作为 execute 的输入，FakeConditionExecutor 原样输出它。
+     */
+    static WorkflowNode condNode(long id, String nodeKey, String branchValue) {
+        WorkflowNode n = node(id, nodeKey, NodeType.CONDITION);
+        n.setConfig(branchValue);
+        return n;
     }
 }

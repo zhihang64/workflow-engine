@@ -202,6 +202,19 @@ public class DagScheduler {
             }
         }
 
+        // ===== 第 5.5 步：建立「按源节点分组的出边表」，供条件路由使用 =====
+        // 拓扑排序只需要 (source,target) 二元关系，用不到 sourcePort；
+        // 但条件路由要靠 sourcePort 判断「这条边属于 true 分支还是 false 分支」，
+        // 所以按「源节点 key」把出边归组，某个 CONDITION 节点跑完后直接查它这一组出边即可。
+        Map<String, List<WorkflowEdge>> outEdgesByKey = new HashMap<>();
+        for (WorkflowEdge edge : edges) {
+            String sourceKey = idToKey.get(edge.getSourceNodeId());
+            if (sourceKey == null) {
+                continue; // 第 3 步已校验两端可翻译，这里纯防御
+            }
+            outEdgesByKey.computeIfAbsent(sourceKey, k -> new ArrayList<>()).add(edge);
+        }
+
         // 把分层结果展平成一份，供「算剩余未执行节点」用。
         // 用展平表 + 全局计数器，比用 (i, j) 双层下标清晰得多 —— 后者在跨层时极易算错.
         List<String> all = levels.stream().flatMap(List::stream).toList();
@@ -209,7 +222,11 @@ public class DagScheduler {
 
         java.util.Set<String> finished =java.util.Collections.synchronizedSet(new java.util.HashSet<>());
 
-        // ===== 第 6 步：逐层推进 + 快速失败 =====
+        // 条件分支未命中的节点集合（含其全部下游后裔）。这些节点永远不会被执行，最终标 SKIPPED。
+        // 用 LinkedHashSet 保留插入顺序，排查时阅读友好。
+        java.util.Set<String> skipped = new LinkedHashSet<>();
+
+        // ===== 第 6 步：逐层推进 + 快速失败 + 条件路由 =====
         try {
             for (List<String> level : levels) {
 //                for (String nodeKey : level) {
@@ -219,9 +236,22 @@ public class DagScheduler {
 //                    runNode(nodeByKey.get(nodeKey), ctx,effective);
 //                }
 
-                List<Future<?>> futures = new ArrayList<>(level.size());
-
+                // 本层要真正执行的节点：排除已判定「条件未命中」而跳过的节点。
+                // 为什么不把 skipped 节点也 submit 进去再由 runNode 内部判断：
+                //   ① submit 了就要占线程、白跑一次；
+                //   ② 更关键——runNode 会执行 executor.execute()，而条件未命中的节点
+                //      本该「根本没轮到」，让它执行等于违背条件分支语义（下行本不该发生的 LLM 调用）。
+                List<String> runnable = new ArrayList<>(level.size());
                 for (String nodeKey : level) {
+                    if (skipped.contains(nodeKey)) {
+                        continue;
+                    }
+                    runnable.add(nodeKey);
+                }
+
+                List<Future<?>> futures = new ArrayList<>(runnable.size());
+
+                for (String nodeKey : runnable) {
                     WorkflowNode node = nodeByKey.get(nodeKey);
                     futures.add(nodePool.submit(() -> {
                         if (ctx.isCancelled()){
@@ -251,14 +281,23 @@ public class DagScheduler {
                         throw new NodeExecutionException(null,"等待并行节点完成时被中断",e);
                     }
                 }
+
+                // ===== 第 6.5 步：本层执行完毕后，解析条件分支，把「未命中分支」及其下游标 SKIPPED =====
+                // 为什么要放在「整层执行完之后」而不是 submit 之前：
+                //   条件节点的输出只有等它自己跑完才知道（"true"/"false"），在此之前无法判断该走哪条边。
+                //   又因为条件节点的所有出边的目标必然在「更后面的层」（拓扑序保证源点在目标点之前），
+                //   所以在本层结束后统一计算跳过的后裔，它们一定还没被执行，可以安全地标 SKIPPED。
+                resolveConditionalSkips(level, nodeByKey, outEdgesByKey, idToKey, ctx, effective, skipped);
             }
             return NodeStatus.SUCCESS;
 
         }catch (CancellationRequestedException cre) {
             List<String> remaining = all.stream()
                     .filter(k -> !finished.contains(k))
+                    .filter(k -> !skipped.contains(k))   // 已判定跳过的节点不该再标 CANCELLED（它们会标 SKIPPED）
                     .toList();
             cancelRemaining(remaining,ctx,effective);
+            markSkipped(skipped, effective);  // 把「条件未命中」的节点真正落成 SKIPPED
             return NodeStatus.CANCELLED;
         }
         catch (NodeExecutionException e) {
@@ -270,10 +309,116 @@ public class DagScheduler {
             String failedKey = e.getNodeKey();
             List<String> remaining = all.stream()
                     .filter(k -> !finished.contains(k))
+                    .filter(k -> !skipped.contains(k))   // 条件未命中的节点标 SKIPPED，不掺进 CANCELLED
                     .filter(k -> !k.equals(failedKey))
                     .toList();
             cancelRemaining(remaining,ctx,effective);
+            markSkipped(skipped, effective);
             return NodeStatus.FAILED;
+        }
+    }
+
+    /**
+     * 解析本层刚执行完的 CONDITION 节点，把「未命中分支」的出口节点及其全部下游后裔登记进 skipped。
+     *
+     * <p><b>条件路由规则</b>（LLD §3.1）：
+     * CONDITION 节点有 {@code true}/{@code false} 两个出口，边的 {@code sourcePort} 标明它属于哪个出口。
+     * 节点执行后输出的字符串（"true"/"false"）决定走哪一侧：只有 {@code sourcePort} 与该输出
+     * 相等的那些出边「接通」，其余出边的目标节点及其后裔全部跳过。
+     *
+     * <p><b>为什么用「输出字符串 vs sourcePort 字符串」直接比较</b>：
+     * 条件执行器被约定只输出 "true"/"false"，端口名也是 "true"/"false"，字符串等值判断最直接、
+     * 无需解析成布尔。若 sourcePort 为 null（普通连线，非条件分支），这条边永远「接通」，不参与跳过判定。
+     *
+     * @param level          本层节点 key（只关心其中已执行成功的 CONDITION 节点）
+     * @param nodeByKey      key→节点
+     * @param outEdgesByKey  源 key→该节点的全部出边
+     * @param idToKey        主键→业务 key（把边的 target id 翻回 key）
+     * @param ctx            执行上下文（读条件节点输出）
+     * @param listener       监听器（本方法不直接通知，只登记 skipped）
+     * @param skipped        跳过集合（会被就地追加，含递归后裔）
+     */
+    private void resolveConditionalSkips(List<String> level,
+                                         Map<String, WorkflowNode> nodeByKey,
+                                         Map<String, List<WorkflowEdge>> outEdgesByKey,
+                                         Map<Long, String> idToKey,
+                                         ExecutionContext ctx,
+                                         ExecutionListener listener,
+                                         java.util.Set<String> skipped) {
+        for (String nodeKey : level) {
+            WorkflowNode node = nodeByKey.get(nodeKey);
+            if (node == null || !NodeType.CONDITION.name().equals(node.getNodeType())) {
+                continue; // 只处理条件节点
+            }
+            // 条件节点的输出即分支值（"true"/"false"）；节点没成功执行则无输出，无从路由
+            NodeResult result = ctx.getOutput(nodeKey);
+            if (result == null || result.output() == null) {
+                continue;
+            }
+            String branch = result.output().trim();
+
+            List<WorkflowEdge> outs = outEdgesByKey.get(nodeKey);
+            if (outs == null) {
+                continue;
+            }
+            for (WorkflowEdge edge : outs) {
+                String port = edge.getSourcePort();
+                // 普通连线（port 为 null）永远接通；条件边只有在 port 与分支值相等时才接通
+                if (port == null) {
+                    continue;
+                }
+                if (port.equals(branch)) {
+                    continue; // 命中分支，正常放行
+                }
+                // 未命中：该边目标及其全部下游后裔都跳过
+                String targetKey = idToKey.get(edge.getTargetNodeId());
+                if (targetKey != null) {
+                    collectDescendants(targetKey, outEdgesByKey, idToKey, skipped);
+                }
+            }
+        }
+    }
+
+    /**
+     * 把一个节点及其全部下游后裔递归登记进 skipped（深度优先）。
+     *
+     * @param key            起点节点 key
+     * @param outEdgesByKey  源 key→出边
+     * @param idToKey        主键→业务 key
+     * @param skipped        跳过集合（就地追加，set 自带去重防环）
+     */
+    private void collectDescendants(String key,
+                                    Map<String, List<WorkflowEdge>> outEdgesByKey,
+                                    Map<Long, String> idToKey,
+                                    java.util.Set<String> skipped) {
+        if (!skipped.add(key)) {
+            return; // 已经在集合里 = 已处理过，避免环上死递归
+        }
+        List<WorkflowEdge> outs = outEdgesByKey.get(key);
+        if (outs == null) {
+            return;
+        }
+        for (WorkflowEdge edge : outs) {
+            String targetKey = idToKey.get(edge.getTargetNodeId());
+            if (targetKey != null) {
+                collectDescendants(targetKey, outEdgesByKey, idToKey, skipped);
+            }
+        }
+    }
+
+    /**
+     * 把 skipped 集合里的节点真正落成 {@link NodeStatus#SKIPPED}（PENDING→SKIPPED + 通知监听器）。
+     *
+     * <p>只处理「从未执行过」的节点（它们是 PENDING）；若某节点已执行（理论上不该出现在 skipped 里），
+     * 状态机 transfer 会拒绝并抛出，把代码 bug 暴露出来。
+     *
+     * @param skipped  待落库的跳过集合
+     * @param listener 监听器
+     */
+    private void markSkipped(java.util.Set<String> skipped, ExecutionListener listener) {
+        for (String nodeKey : skipped) {
+            ExecutionStateMachine.transfer(NodeStatus.PENDING, NodeStatus.SKIPPED);
+            notifyNodeFinish(listener, nodeKey, NodeStatus.SKIPPED, null, "条件分支未命中，本节点被跳过");
         }
     }
 
