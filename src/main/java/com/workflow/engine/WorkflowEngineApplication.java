@@ -1,7 +1,9 @@
 package com.workflow.engine;
 
+import com.workflow.engine.infra.OpenAiCompatibleProperties;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
 /**
@@ -29,6 +31,11 @@ import org.springframework.scheduling.annotation.EnableScheduling;
  */
 @EnableScheduling
 @SpringBootApplication
+// 显式注册配置属性类：本项目此前没有任何 @ConfigurationProperties 绑定类，
+// 不会靠 @ConfigurationPropertiesScan 自动发现，所以在这里显式登记（最稳妥）。
+// 注意 @EnableConfigurationProperties 与 @ConfigurationPropertiesScan 二选一即可，
+// 这里用「点名登记」的写法，新增绑定类时在下面补一项，行为最可预期。
+@EnableConfigurationProperties(OpenAiCompatibleProperties.class)
 public class WorkflowEngineApplication {
 
     /**

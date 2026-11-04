@@ -115,14 +115,36 @@ mybatis-plus:
 # LLM 节点配置
 # ============================================================
 llm:
-  # 【占位实现开关】true = 使用 StubLlmClient，不真的调模型，返回固定文本。
-  # M1 阶段保持 true：目标是先验证"调度链路能跑通"，而不是模型效果。
-  # 接入真模型（DeepSeek 等）时：把这里改成 false，并新建一个
-  # @Component + @ConditionalOnProperty(name="llm.stub-enabled", havingValue="false")
-  # 的实现类即可，LlmExecutor 无需任何改动。
-  # ⚠️ 注意不要用 @ConditionalOnMissingBean 来实现这个开关 ——
-  #    它用在 @Component 上会把自己也算进判断，导致两个实现都不注册（实测踩过，详见 StubLlmClient 注释）。
+  # 【占位实现开关】
+  #   true（默认）= 使用 StubLlmClient，不真的调模型，返回固定文本，开箱即用、测试稳定。
+  #   false      = 使用 OpenAiCompatibleLlmClient，调用真实的「OpenAI 兼容」/chat/completions 端点。
+  # 两个实现的启用条件严格互斥（见各自类上的 @ConditionalOnProperty），不会同时或都不注册。
+  # ⚠️ 不要用 @ConditionalOnMissingBean 做这个开关：用在 @Component 上会把自己也算进判断，
+  #    导致两个实现都不注册、启动失败（实测踩过，详见 StubLlmClient 注释）。
   stub-enabled: true
+
+  # 【OpenAI 兼容端点配置】只有 stub-enabled=false 时才生效。
+  # 任何实现 OpenAI chat completions 协议的服务都能接：
+  #   DeepSeek   base-url: https://api.deepseek.com          model 例 deepseek-chat
+  #   OpenAI     base-url: https://api.openai.com            model 例 gpt-4o-mini
+  #   通义千问   base-url: https://dashscope.aliyuncs.com/compatible-mode
+  #   Kimi       base-url: https://api.moonshot.cn
+  #   硅基流动   base-url: https://api.siliconflow.cn
+  #   Ollama     base-url: http://127.0.0.1:11434   api-key 留空
+  #   one-api 网关 base-url: http://127.0.0.1:3000
+  # 用法：把 stub-enabled 改 false，填好 base-url / api-key（建议用环境变量注入），
+  #      节点 config 里写 {"model":"<你的模型名>","promptTemplate":"..."} 即可。
+  openai:
+    # 端点根地址，不含 /chat/completions 路径（路径由 path 单独配置）
+    base-url: ${LLM_BASE_URL:https://api.deepseek.com}
+    # API Key：优先取环境变量 LLM_API_KEY，未设置则为空（内网无鉴权端点可留空）
+    api-key: ${LLM_API_KEY:}
+    # 请求路径；OpenAI 官方为 /v1/chat/completions，DeepSeek 两种都支持
+    path: /v1/chat/completions
+    # 连接/读取超时（秒）
+    timeout-seconds: 60
+    # 节点 config 未指定 model 时的兜底模型名（留空则用 LlmExecutor 的内置默认）
+    default-model: ${LLM_DEFAULT_MODEL:deepseek-chat}
 
 management:
   endpoints:
