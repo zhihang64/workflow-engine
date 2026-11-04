@@ -98,14 +98,22 @@ class OpenAiCompatibleLlmClientTest {
         }
     }
 
-    /** 构造一个指向假服务器、带或不带 key 的客户端。 */
+    /**
+     * 构造一个指向假服务器、带或不带 key 的客户端。
+     *
+     * <p>改造后 {@link OpenAiCompatibleLlmClient} 不再直接吃 properties，而是每次调用时从
+     * {@link com.workflow.engine.settings.LlmSettingsHolder} 现取设置（这样才能运行期热切换）。
+     * 所以这里先把 properties 塞进 holder，再交给客户端。
+     */
     private OpenAiCompatibleLlmClient newClient(String apiKey) {
         OpenAiCompatibleProperties props = new OpenAiCompatibleProperties();
         props.setBaseUrl(baseUrl);
         props.setApiKey(apiKey);
         props.setPath("/v1/chat/completions");
         props.setTimeoutSeconds(10);
-        return new OpenAiCompatibleLlmClient(objectMapper, props);
+        props.setStubEnabled(false);
+        return new OpenAiCompatibleLlmClient(
+                objectMapper, new com.workflow.engine.settings.LlmSettingsHolder(props));
     }
 
     @Test
@@ -156,7 +164,8 @@ class OpenAiCompatibleLlmClientTest {
     void chatShouldFailFastWhenBaseUrlMissing() {
         OpenAiCompatibleProperties props = new OpenAiCompatibleProperties();
         props.setBaseUrl("");
-        OpenAiCompatibleLlmClient client = new OpenAiCompatibleLlmClient(objectMapper, props);
+        OpenAiCompatibleLlmClient client = new OpenAiCompatibleLlmClient(
+                objectMapper, new com.workflow.engine.settings.LlmSettingsHolder(props));
         assertThatThrownBy(() -> client.chat("deepseek-chat", "hi", 0.0))
                 .isInstanceOf(LlmCallException.class)
                 .hasMessageContaining("base-url");

@@ -66,6 +66,31 @@ public class OpenAiCompatibleProperties {
      */
     private String defaultModel = "";
 
+    /**
+     * 占位实现开关 {@code llm.stub-enabled} 的只读影像。
+     *
+     * <p>本类只绑定 {@code llm.openai.*}，拿不到 {@code llm.stub-enabled}。
+     * 但 {@link com.workflow.engine.settings.LlmSettingsHolder} 初始化时需要一个「当前是否用真模型」的初值，
+     * 所以这里用一个独立字段接收它 —— 由启动类通过 {@code @Value} 在
+     * {@link #setStubEnabled(Boolean)} 里注入（见 {@code WorkflowEngineApplication}）。
+     *
+     * <p>未注入时为 {@code null}，语义等同 yml 默认（即 stub 开启）。
+     */
+    private Boolean stubEnabled;
+
+    public Boolean getStubEnabled() {
+        return stubEnabled;
+    }
+
+    public void setStubEnabled(Boolean stubEnabled) {
+        this.stubEnabled = stubEnabled;
+    }
+
+    /** {@code stub-enabled} 是否有效开启（null/缺省视为 true，与 yml 的 matchIfMissing 语义一致）。 */
+    public boolean isStubEnabledOrDefault() {
+        return stubEnabled == null || stubEnabled;
+    }
+
     public String getBaseUrl() {
         return baseUrl;
     }

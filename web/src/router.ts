@@ -25,6 +25,11 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/ExecutionView.vue'),
     props: true,
   },
+  {
+    path: '/settings',
+    name: 'settings',
+    component: () => import('@/views/SettingsView.vue'),
+  },
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ]
 

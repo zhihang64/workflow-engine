@@ -13,6 +13,7 @@ const active = computed(() => {
   if (route.name === 'workflow-list') return 'list'
   if (route.name === 'workflow-editor') return 'editor'
   if (route.name === 'execution') return 'exec'
+  if (route.name === 'settings') return 'settings'
   return ''
 })
 </script>
@@ -27,6 +28,9 @@ const active = computed(() => {
       <nav class="nav">
         <RouterLink to="/" class="nav-item" :class="{ active: active === 'list' }">
           <span class="dot" /> 工作流列表
+        </RouterLink>
+        <RouterLink to="/settings" class="nav-item" :class="{ active: active === 'settings' }">
+          <span class="dot" /> 大模型设置
         </RouterLink>
       </nav>
       <div class="sidebar-footer text-muted">

@@ -1,6 +1,7 @@
 package com.workflow.engine;
 
 import com.workflow.engine.infra.OpenAiCompatibleProperties;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -53,6 +54,23 @@ public class WorkflowEngineApplication {
      */
     public static void main(String[] args) {
         SpringApplication.run(WorkflowEngineApplication.class, args);
+    }
+
+    /**
+     * 把 {@code llm.stub-enabled} 的值顺带喂给 {@link OpenAiCompatibleProperties#setStubEnabled}。
+     *
+     * <p><b>为什么需要这个桥</b>：{@code @ConfigurationProperties(prefix="llm.openai")} 只绑定
+     * {@code llm.openai.*} 子树，看不到 {@code llm.stub-enabled}。而前端「设置」页初始化时，
+     * 需要知道「当前到底用的是 stub 还是真模型」。用一个 {@code @Value} 在启动阶段把它读出来、
+     * 塞进属性对象，供 {@code LlmSettingsHolder} 取初始值 —— 不改动任何调用链。
+     *
+     * @param stubEnabled yml 里的 {@code llm.stub-enabled}（缺省 true）
+     * @param props       已绑定的 OpenAI 兼容配置对象
+     */
+    @org.springframework.beans.factory.annotation.Autowired
+    public void bridgeStubSwitch(@Value("${llm.stub-enabled:true}") boolean stubEnabled,
+                                 OpenAiCompatibleProperties props) {
+        props.setStubEnabled(stubEnabled);
     }
 
 }

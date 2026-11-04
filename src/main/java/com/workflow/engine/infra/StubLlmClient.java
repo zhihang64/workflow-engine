@@ -1,6 +1,5 @@
 package com.workflow.engine.infra;
 
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
@@ -40,11 +39,6 @@ import org.springframework.stereotype.Component;
  * 排查手段：{@code --debug} 启动，看条件评估报告（上面那段就是它打出来的）。
  */
 @Component
-@ConditionalOnProperty(
-        name = "llm.stub-enabled",
-        havingValue = "true",
-        // matchIfMissing = true：配置项没写时也生效，保证 M1 开箱可用（默认走占位实现）
-        matchIfMissing = true)
 public class StubLlmClient implements LlmClient {
 
     /**
