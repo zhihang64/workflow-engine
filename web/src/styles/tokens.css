@@ -1,0 +1,70 @@
+/* ============================================================
+   设计令牌（Design Tokens）
+   为什么单独一个文件：颜色/间距/圆角/字号全部集中成 CSS 变量，
+   组件里只引用 var(--xxx)，改主题只需动这里。深色工控风，
+   与画布同色系，节点状态灯用固定语义色，避免各处硬编码。
+   ============================================================ */
+:root {
+  /* 背景层次：越靠后越深，用于面板堆叠 */
+  --bg-base: #0d1117;
+  --bg-panel: #161b22;
+  --bg-elevated: #1c2333;
+  --bg-input: #0d1117;
+  --bg-hover: #232b3b;
+
+  /* 边框 */
+  --border: #2a3446;
+  --border-strong: #3d4b63;
+
+  /* 文本 */
+  --text-primary: #e6edf3;
+  --text-secondary: #9aa7b8;
+  --text-muted: #6b7788;
+
+  /* 品牌/交互色 */
+  --accent: #4c8dff;
+  --accent-hover: #6ba1ff;
+  --accent-dim: rgba(76, 141, 255, 0.15);
+
+  /* 语义色 = 节点状态色（与后端 NodeStatus 一一对应） */
+  --status-pending: #8b97a8;   /* PENDING   待执行 */
+  --status-running: #4c8dff;   /* RUNNING   执行中（蓝，带脉冲） */
+  --status-success: #3fb950;   /* SUCCESS   成功 */
+  --status-failed: #f85149;    /* FAILED    失败 */
+  --status-skipped: #a371f7;   /* SKIPPED   跳过（条件未命中） */
+  --status-cancelled: #d29922; /* CANCELLED 已取消 */
+
+  /* 节点类型色 */
+  --type-start: #3fb950;
+  --type-end: #f85149;
+  --type-llm: #4c8dff;
+  --type-http: #d29922;
+  --type-condition: #a371f7;
+
+  /* 间距 */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+
+  /* 圆角 */
+  --radius-sm: 4px;
+  --radius: 8px;
+  --radius-lg: 12px;
+
+  /* 字号 */
+  --fs-xs: 11px;
+  --fs-sm: 13px;
+  --fs-base: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 20px;
+
+  /* 阴影 */
+  --shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.3);
+
+  /* 等宽字体（展示 JSON / 输出 / 节点 key） */
+  --font-mono: 'JetBrains Mono', 'Fira Code', Consolas, 'Courier New', monospace;
+}

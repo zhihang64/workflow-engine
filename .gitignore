@@ -46,3 +46,8 @@ HELP.md
 # ---------- AI 参考实现暂存区（不参与版本控制）----------
 .ai-reference/
 .codebuddy/
+
+# 前端子工程（web/）构建产物与依赖
+web/node_modules/
+web/dist/
+web/*.local

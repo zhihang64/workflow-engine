@@ -221,11 +221,15 @@ public class ExecutionServiceImpl implements ExecutionService {
         ExecutionContext ctx = runningContexts.get(executionId);
         if (ctx != null) {
             // 先协作式通知引擎退出（运行中的节点会在下一个边界检查点抛出取消异常）
-            ctx.cancel();
+            // ctx.cancel() 用 CAS：首次返回 true，重复调用返回 false —— 用它作为「本次是否真的发起了取消」
+            // 的判据，避免对同一执行重复取消时也回 202（第二次应回 409，语义是「已结束/无人在跑」）。
+            boolean firstRequest = ctx.cancel();
+            cancelPendingDetails(executionId);
+            return firstRequest;
         }
-        // 再把还没轮到的 PENDING 明细直接标 CANCELLED
+        // ctx 不在运行表中：执行已结束、已取消或从未开始 —— 仍尝试清理残留 PENDING，但返回 false（→ 409）。
         cancelPendingDetails(executionId);
-        return ctx != null;
+        return false;
     }
 
     private void finish(WorkflowExecution execution, ExecutionContext ctx, List<WorkflowNode> nodes,

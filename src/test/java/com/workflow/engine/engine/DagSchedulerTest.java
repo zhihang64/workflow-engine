@@ -880,4 +880,65 @@ class DagSchedulerTest {
         n.setConfig(branchValue);
         return n;
     }
+
+    /**
+     * 用例 15（回归）：正常 SUCCESS 路径下，被跳过节点必须**通知监听器 SKIPPED**。
+     *
+     * <p><b>为什么必须单独有这条</b>：用例 12~14 只用 {@code calls.isEmpty()} 断言「跳过节点没执行」，
+     * 但「没执行」≠「被标记为 SKIPPED」。真实的生产实现里，跳过状态是靠
+     * {@code DagScheduler.markSkipped(...)} → {@code listener.onNodeFinish(key, SKIPPED, ...)}
+     * 落库到 node_executions.status 的。曾出现过一个真实 bug：
+     * {@code markSkipped} 只写在 CANCELLED / FAILED 两个 catch 分支里，
+     * 而正常成功的 {@code return SUCCESS} 之前**漏调**，导致跳过节点在库里永远停在 PENDING。
+     * 单测的 NOOP 监听器掩盖了它，只有「记录型监听器」才能锁死。
+     *
+     * <p>本用例用一个 RecordingListener 收集 onNodeFinish 的 (nodeKey, status)，
+     * 断言 false 分支的 f_http 与 f_end 都以 SKIPPED 被通知。
+     */
+    @Test
+    @DisplayName("条件路由：正常成功路径也必须把跳过节点通知为 SKIPPED（防 PENDING 残留回归）")
+    void skippedNodesShouldBeNotifiedAsSkippedOnSuccessPath() {
+        FakeExecutor startExec = new FakeExecutor(NodeType.START, false);
+        FakeExecutor tLlm = new FakeExecutor(NodeType.LLM, false);
+        FakeExecutor fHttp = new FakeExecutor(NodeType.HTTP, false);
+        FakeExecutor fEnd = new FakeExecutor(NodeType.END, false);
+        FakeConditionExecutor condExec = new FakeConditionExecutor();
+
+        DagScheduler scheduler = new DagScheduler(
+                List.of(startExec, tLlm, fHttp, fEnd, condExec),
+                java.util.concurrent.Executors.newFixedThreadPool(4));
+
+        List<WorkflowNode> nodes = List.of(
+                node(1L, "start", NodeType.START),
+                condNode(2L, "cond", "true"),
+                node(3L, "t_llm", NodeType.LLM),       // true 分支叶子，执行
+                node(4L, "f_http", NodeType.HTTP),     // false 分支，应 SKIPPED
+                node(5L, "f_end", NodeType.END)        // false 分支下游，应 SKIPPED
+        );
+        List<WorkflowEdge> edges = List.of(
+                edge(1L, 2L),
+                edge(2L, 3L, "true"),
+                edge(2L, 4L, "false"),
+                edge(4L, 5L)
+        );
+
+        // 记录型监听器：并发安全地收集「nodeKey → 终态」
+        java.util.Map<String, NodeStatus> finishedStatus =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        ExecutionListener recorder = new ExecutionListener() {
+            @Override
+            public void onNodeFinish(String nodeKey, NodeStatus status, String output, String errorMessage) {
+                finishedStatus.put(nodeKey, status);
+            }
+        };
+
+        NodeStatus result = scheduler.schedule(nodes, edges, new ExecutionContext(Map.of()), recorder);
+
+        assertThat(result).isEqualTo(NodeStatus.SUCCESS);
+        // true 分支执行成功
+        assertThat(finishedStatus.get("t_llm")).isEqualTo(NodeStatus.SUCCESS);
+        // 关键：跳过节点必须以 SKIPPED 被通知（而不是缺失 / PENDING / CANCELLED）
+        assertThat(finishedStatus.get("f_http")).isEqualTo(NodeStatus.SKIPPED);
+        assertThat(finishedStatus.get("f_end")).isEqualTo(NodeStatus.SKIPPED);
+    }
 }

@@ -289,6 +289,8 @@ public class DagScheduler {
                 //   所以在本层结束后统一计算跳过的后裔，它们一定还没被执行，可以安全地标 SKIPPED。
                 resolveConditionalSkips(level, nodeByKey, outEdgesByKey, idToKey, ctx, effective, skipped);
             }
+            // 正常结束也要把「条件未命中」的节点落成 SKIPPED，否则它们会永远停在 PENDING。
+            markSkipped(skipped, effective);
             return NodeStatus.SUCCESS;
 
         }catch (CancellationRequestedException cre) {
