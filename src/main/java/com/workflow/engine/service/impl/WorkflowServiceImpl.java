@@ -1,6 +1,7 @@
 package com.workflow.engine.service.impl;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.workflow.engine.controller.WorkflowNotFoundException;
 import com.workflow.engine.dto.CreateWorkflowRequest;
 import com.workflow.engine.dto.EdgeDTO;
 import com.workflow.engine.dto.NodeDTO;
@@ -170,7 +171,7 @@ public class WorkflowServiceImpl implements WorkflowService {
     public void updateStatus(Long id, String targetStatus) {
         WorkflowDefinition def = definitionMapper.selectById(id);
         if (def == null) {
-            throw new IllegalArgumentException("工作流不存在：id = " + id);
+            throw new WorkflowNotFoundException("工作流不存在：id = " + id);
         }
         if ("PUBLISHED".equals(targetStatus)) {
             validateDag(id);
@@ -209,7 +210,7 @@ public class WorkflowServiceImpl implements WorkflowService {
     public void updateName(Long id, String newName) {
         WorkflowDefinition def = definitionMapper.selectById(id);
         if (def == null) {
-            throw new IllegalArgumentException("工作流不存在：id=" + id);
+            throw new WorkflowNotFoundException("工作流不存在：id=" + id);
         }
         def.setName(newName);
         definitionMapper.updateById(def);
@@ -224,7 +225,7 @@ public class WorkflowServiceImpl implements WorkflowService {
     public void delete(Long id) {
         WorkflowDefinition def = definitionMapper.selectById(id);
         if (def == null) {
-            throw new IllegalArgumentException("工作流不存在：id=" + id);
+            throw new WorkflowNotFoundException("工作流不存在：id=" + id);
         }
 
         // 注意：按 workflowId 查执行记录（之前写成按执行表主键 id 查，永远是 0，判重失效）
