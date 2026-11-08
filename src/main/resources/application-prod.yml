@@ -1,0 +1,52 @@
+# ============================================================
+# 生产环境配置（profile: prod）
+# 启动：java -jar app.jar --spring.profiles.active=prod
+#  或  SPRING_PROFILES_ACTIVE=prod（Docker Compose 里已设）
+#
+# 【本文件的设计原则】所有会因环境变化的值全部走「环境变量占位符 + 合理默认」，
+# 镜像里不写死任何主机名、口令、密钥。换环境只改环境变量，不改代码、不重打镜像。
+# ============================================================
+
+spring:
+  datasource:
+    # 生产用 DB_HOST/DB_PORT/DB_NAME 组合，默认指向 docker-compose 里的 mysql 服务名
+    url: jdbc:mysql://${DB_HOST:mysql}:${DB_PORT:3306}/${DB_NAME:workflow_engine}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:1234}
+    hikari:
+      pool-name: WfHikariPool
+      # 生产连接池按并发量调：单实例给 20，需与 MySQL max_connections 匹配
+      maximum-pool-size: ${DB_POOL_MAX:20}
+      minimum-idle: ${DB_POOL_MIN:4}
+      connection-timeout: 30000
+      # 连接存活检测：空闲连接被 MySQL 侧掐断（wait_timeout）时能及时发现
+      max-lifetime: 1800000
+      connection-test-query: SELECT 1
+
+  # 生产关闭 MyBatis SQL 明文日志（开发期开着方便），改由日志框架控制级别
+mybatis-plus:
+  configuration:
+    log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
+
+logging:
+  level:
+    root: INFO
+    com.workflow.engine: INFO
+  file:
+    # 容器内日志落盘路径，docker-compose 已挂 volume 到宿主机 /app/logs
+    name: ${LOG_FILE:/app/logs/workflow-engine.log}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+      # 健康检查探针：Docker/K8s 用它判断容器是否就绪（DB 连不上会 DOWN）
+      probes:
+        enabled: true
+  info:
+    env:
+      enabled: true

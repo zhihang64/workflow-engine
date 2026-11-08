@@ -1,0 +1,20 @@
+# ============================================================
+# 后端 .dockerignore —— 减小构建上下文、加快构建、避免把本地垃圾打进镜像
+# （Docker 构建时会把 context 目录整个发给 daemon，node_modules/target 这类巨大目录务必排除）
+# ============================================================
+target/
+*.jar
+*.war
+logs/
+.git/
+.gitignore
+.idea/
+*.iml
+.vscode/
+docs/
+.ai-reference/
+.codebuddy/
+web/
+*.md
+.env
+*.log
