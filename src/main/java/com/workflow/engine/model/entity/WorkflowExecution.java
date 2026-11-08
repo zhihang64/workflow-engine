@@ -108,6 +108,20 @@ public class WorkflowExecution {
     private Integer version;
 
     /**
+     * 全链路追踪 ID（V1.1 新增），可空。
+     *
+     * <p>一次执行对应一个 traceId，形如 {@code trace-{executionId}-{8位随机}}。
+     * 作用：把「HTTP 请求 → 异步线程 → 7 个节点 → 日志/事件/落库」串成一条可追的链。
+     * 排查线上问题时，只需 {@code grep <traceId> 日志} 就能还原整条执行故事。
+     *
+     * <p>为什么落库而不是只放内存：进程重启后，历史执行仍要能按 traceId 反查日志，
+     * 单靠内存里的 ThreadLocal 在重启后就丢了。
+     *
+     * <p>为什么可空：兼容 M1~M7 时期没有 traceId 的历史执行记录。
+     */
+    private String traceId;
+
+    /**
      * 记录创建时间（{@code DATETIME(3)}），插入时由 MyMetaObjectHandler 填充。
      *
      * <p>这是本表<b>唯一</b>需要自动填充的时间字段 —— 它表示"这条执行记录何时被创建"，

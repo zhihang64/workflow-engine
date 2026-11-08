@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  workflow-engine 日志配置（V1.1）
+
+  为什么需要 logback-spring.xml 而不是只用 application.yml 的 logging.level：
+  我们希望在每行日志前面带上 [traceId]，这需要自定义 pattern。
+  application.yml 只能调级别、改不了 pattern 里的 MDC 占位符布局。
+
+  %X{traceId:-} 的意思：从 MDC 取 traceId，取不到就显示空（而不是报错或显示 "traceId_IS_UNDEFINED"）。
+  这样 actuator / 未经过 TraceFilter 的日志也能正常输出。
+-->
+<configuration>
+
+    <!-- 引入 Spring Boot 默认的颜色与默认值（不引它，控制台日志就没有颜色、也没有默认 layout） -->
+    <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+
+    <!-- 控制台输出：开发期看 -->
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <!-- [traceId] 放在时间之后、级别之前，扫日志时一眼能看到同一次执行的连续行 -->
+            <pattern>%d{HH:mm:ss.SSS} %clr([%X{traceId:-}]){magenta} %clr(%5p) %clr(${PID:-}){magenta} --- [%15.15t] %-40.40logger{39} : %m%n</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+    </appender>
+
+    <!-- 文件输出：生产期看。路径由 logging.file.name 控制（application-prod.yml 里设 /app/logs/...） -->
+    <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${LOG_FILE:-logs/workflow-engine.log}</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <!-- 按天 + 按大小滚动，历史日志压缩 -->
+            <fileNamePattern>${LOG_FILE:-logs/workflow-engine}.%d{yyyy-MM-dd}.%i.gz</fileNamePattern>
+            <maxFileSize>50MB</maxFileSize>
+            <maxHistory>30</maxHistory>
+            <totalSizeCap>1GB</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%X{traceId:-}] %5p ${PID:-} --- [%15.15t] %-40.40logger{39} : %m%n</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+    </appender>
+
+    <!-- 本项目包下开 INFO，可以随时调成 DEBUG 看内部细节 -->
+    <logger name="com.workflow.engine" level="INFO"/>
+
+    <!-- 生产 profile：只写文件（控制台在容器里意义不大），开发 profile：控制台 + 文件 -->
+    <springProfile name="prod">
+        <root level="INFO">
+            <appender-ref ref="FILE"/>
+        </root>
+    </springProfile>
+
+    <springProfile name="!prod">
+        <root level="INFO">
+            <appender-ref ref="CONSOLE"/>
+            <appender-ref ref="FILE"/>
+        </root>
+    </springProfile>
+
+</configuration>

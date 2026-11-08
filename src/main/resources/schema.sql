@@ -81,10 +81,12 @@ CREATE TABLE workflow_executions (
     finished_at   DATETIME(3)     NULL                    COMMENT '结束时间',
     duration_ms   INT             NULL                    COMMENT '总耗时（毫秒）',
     version       INT             NOT NULL DEFAULT 0      COMMENT '乐观锁版本号',
+    trace_id      VARCHAR(64)     NULL                    COMMENT '全链路追踪 ID（V1.1；串 HTTP→异步→节点→日志）',
     created_at    DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
     PRIMARY KEY (id),
     KEY idx_workflow_id (workflow_id),
-    KEY idx_status (status)
+    KEY idx_status (status),
+    KEY idx_trace_id (trace_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='执行实例（每次跑记一笔）';
 
 

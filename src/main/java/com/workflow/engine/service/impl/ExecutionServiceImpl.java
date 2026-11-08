@@ -1,6 +1,7 @@
 package com.workflow.engine.service.impl;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.workflow.engine.common.TraceContext;
 import com.workflow.engine.engine.DagScheduler;
 import com.workflow.engine.engine.ExecutionContext;
 import com.workflow.engine.engine.ExecutionListener;
@@ -114,6 +115,16 @@ public class ExecutionServiceImpl implements ExecutionService {
         executionMapper.insert(execution);
         Long executionId = execution.getId();
 
+        // ★ V1.1：落库拿到自增 id 后，生成 traceId 并回写。
+        // 为什么插完再 UPDATE 一次而不是插之前生成：traceId 想带 executionId 做前缀，
+        // 而 executionId 只有 insert 之后才有。多一次 update 换取「日志里一眼看出是哪个执行」，值得。
+        String traceId = TraceContext.generateForExecution(executionId);
+        WorkflowExecution tracePatch = new WorkflowExecution();
+        tracePatch.setId(executionId);
+        tracePatch.setTraceId(traceId);
+        executionMapper.updateById(tracePatch);
+        execution.setTraceId(traceId);  // 内存对象也同步，后面捕给异步线程用
+
         // ===== 第 5 步：为每个节点预建明细（PENDING），与 M1 一致 =====
         Map<String, Long> nodeExecIds = new HashMap<>(nodes.size());
         for (WorkflowNode node : nodes) {
@@ -137,7 +148,20 @@ public class ExecutionServiceImpl implements ExecutionService {
 
         runningContexts.put(executionId,ctx);
 
-        schedulerPool.submit(() -> runAsync(execution, nodes, edges, ctx, listener, recording));
+        // ★ V1.1 全链路追踪：把请求线程的 traceId 捕获下来，带进异步线程。
+        // MDC / ThreadLocal 都不会自动跨线程传播 —— 必须在这里抓一次，子线程里重新 set。
+        // traceId 在第 4 步已生成并落库（带 executionId 前缀），此处直接用，保证台账与日志一致。
+        final String traceIdForAsync = execution.getTraceId();
+
+        schedulerPool.submit(() -> {
+            // 子线程重新绑定 traceId（父线程的 ThreadLocal/MDC 传不过来）
+            TraceContext.set(traceIdForAsync);
+            try {
+                runAsync(execution, nodes, edges, ctx, listener, recording);
+            } finally {
+                TraceContext.clear();
+            }
+        });
 
         // ★ 立刻返回：HTTP 请求在这里就结束了，前端马上拿到 executionId 去连 SSE。
         log.info("工作流执行已提交后台：executionId={}, workflowId={}", executionId, workflowId);
