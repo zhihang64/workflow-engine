@@ -28,4 +28,29 @@ public interface ExecutionService {
      * @return 回放视图（含节点时序 + 依赖边）
      */
     ExecutionReplayVO replay(Long executionId);
+
+    /**
+     * 断点续跑（V1.1 · D3-4）：基于一次历史执行，新建一次执行，
+     * 把历史里已 SUCCESS 的节点输出预填进新 {@code ExecutionContext}，
+     * 让这些节点「复用、不重执行」，只真正重跑失败/未完成的节点。
+     *
+     * <p>返回新建的执行 id（异步跑）。源执行不存在抛 404/1003；
+     * 源执行还在跑 / 已成功（无需续跑）等非法状态抛 {@link IllegalArgumentException}。
+     *
+     * @param sourceExecutionId 被续跑的源执行 id
+     * @return 新执行 id
+     */
+    Long rerun(Long sourceExecutionId);
+
+    /**
+     * 单节点重试（V1.1 · D3-4）：仅当该节点在源执行中为 FAILED 时允许，
+     * 新执行复用其它已 SUCCESS 节点的输出，把该节点的 retryCount 从旧值 +1 后重新单独跑。
+     *
+     * <p>返回新建的执行 id。源执行不存在 404/1003；目标节点不存在 / 非 FAILED 抛 IllegalArgumentException。
+     *
+     * @param sourceExecutionId 源执行 id
+     * @param nodeKey           要重试的节点业务键
+     * @return 新执行 id
+     */
+    Long retryNode(Long sourceExecutionId, String nodeKey);
 }

@@ -78,6 +78,26 @@ public class ExecutionController {
 
     public record StartRequest(Long workflowId,Map<String,Object> input){}
 
+    /**
+     * 断点续跑（V1.1 · D3-4）：基于一次失败/取消的历史执行，新建一次执行，
+     * 复用其中已 SUCCESS 节点的输出，只真正重跑失败/未完成的节点。返回新执行 id。
+     */
+    @PostMapping("/{id}/rerun")
+    public Map<String,Object> rerun(@PathVariable long id){
+        long newExecutionId = executionService.rerun(id);
+        return Map.of("executionId", newExecutionId, "sourceExecutionId", id);
+    }
+
+    /**
+     * 单节点重试（V1.1 · D3-4）：仅当该节点在源执行中为 FAILED 时允许，
+     * 复用其它已 SUCCESS 节点的输出，将该节点 retryCount +1 后重新执行。返回新执行 id。
+     */
+    @PostMapping("/{id}/nodes/{nodeKey}/retry")
+    public Map<String,Object> retryNode(@PathVariable long id, @PathVariable String nodeKey){
+        long newExecutionId = executionService.retryNode(id, nodeKey);
+        return Map.of("executionId", newExecutionId, "sourceExecutionId", id, "retryNode", nodeKey);
+    }
+
     @PostMapping("/{id}/cancel")
     public ResponseEntity<?> cancel(@PathVariable Long id){
         boolean triggered = executionService.cancelExecution(id);

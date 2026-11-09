@@ -314,6 +314,220 @@ public class ExecutionServiceImpl implements ExecutionService {
         return replay;
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p><b>实现要点（D3-4 · 复用已成功节点）</b>：
+     * <ol>
+     *   <li>取源执行、源节点明细、节点定义、边；来源不存在抛 404/1003。</li>
+     *   <li>状态守卫：RUNNING 不能续跑（会与在跑的上下文打架）；SUCCESS 无需续跑；
+     *       仅 FAILED / CANCELLED 允许续跑。</li>
+     *   <li>把源执行里 <b>SUCCESS 节点的输出</b> 预填进新的 {@link ExecutionContext}；
+     *       DagScheduler 的 runNode 一进来就查 ctx，有输出即复用、跳过 execute()。</li>
+     *   <li>为每个节点重新建 PENDING 明细（retryCount 沿用源值），异步起跑。</li>
+     * </ol>
+     */
+    @Override
+    public Long rerun(Long sourceExecutionId) {
+        return rerunInternal(sourceExecutionId, null);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p><b>实现要点（D3-4 · 单节点重试）</b>：
+     * <ol>
+     *   <li>同 {@link #rerun} 的前置校验与「SUCCESS 节点输出预填」。</li>
+     *   <li>额外要求：目标节点在源执行里必须是 FAILED（否则无从重试），且它<b>不能被预填</b>
+     *       —— 从预填集合里排除掉，让它真正重跑一次。</li>
+     *   <li>目标节点的 retryCount = 源值 + 1；其余节点沿用源值的 retryCount。</li>
+     * </ol>
+     */
+    @Override
+    public Long retryNode(Long sourceExecutionId, String nodeKey) {
+        if (nodeKey == null || nodeKey.isBlank()) {
+            throw new IllegalArgumentException("nodeKey 不能为空");
+        }
+        return rerunInternal(sourceExecutionId, nodeKey);
+    }
+
+    /**
+     * rerun / retryNode 的共用实现。
+     *
+     * @param retryNodeKey 为 null 表示整段续跑（rerun）；非 null 表示只重试该节点（retry）
+     */
+    private Long rerunInternal(Long sourceExecutionId, String retryNodeKey) {
+        if (sourceExecutionId == null) {
+            throw new IllegalArgumentException("sourceExecutionId 不能为空");
+        }
+        // 1) 源执行
+        WorkflowExecution source = executionMapper.selectById(sourceExecutionId);
+        if (source == null) {
+            throw new WorkflowNotFoundException("源执行不存在：" + sourceExecutionId);
+        }
+        String sourceStatus = source.getStatus();
+        if (NodeStatus.RUNNING.name().equals(sourceStatus) || NodeStatus.PENDING.name().equals(sourceStatus)) {
+            throw new IllegalArgumentException("执行仍在进行中，不能续跑：" + sourceExecutionId);
+        }
+
+        // 2) 源节点明细
+        List<NodeExecution> details = nodeExecutionMapper.selectList(
+                Wrappers.<NodeExecution>lambdaQuery()
+                        .eq(NodeExecution::getExecutionId, sourceExecutionId));
+
+        // retry 模式：目标节点必须存在且为 FAILED
+        NodeExecution retryTarget = null;
+        if (retryNodeKey != null) {
+            for (NodeExecution d : details) {
+                if (retryNodeKey.equals(d.getNodeKey())) {
+                    retryTarget = d;
+                    break;
+                }
+            }
+            if (retryTarget == null) {
+                throw new IllegalArgumentException("源执行中不存在该节点：" + retryNodeKey);
+            }
+            if (!NodeStatus.FAILED.name().equals(retryTarget.getStatus())) {
+                throw new IllegalArgumentException(
+                        "节点 [" + retryNodeKey + "] 当前状态为 " + retryTarget.getStatus() + "，只有 FAILED 节点可重试");
+            }
+        } else {
+            // rerun 模式：源执行必须处于「失败或已取消」，成功的没必要续跑
+            if (NodeStatus.SUCCESS.name().equals(sourceStatus)) {
+                throw new IllegalArgumentException("执行已成功，无需续跑：" + sourceExecutionId);
+            }
+        }
+
+        Long workflowId = source.getWorkflowId();
+        List<WorkflowNode> nodes = nodeMapper.selectList(
+                Wrappers.<WorkflowNode>lambdaQuery().eq(WorkflowNode::getWorkflowId, workflowId));
+        if (nodes.isEmpty()) {
+            throw new IllegalArgumentException("工作流没有任何节点，无法续跑：id=" + workflowId);
+        }
+        List<WorkflowEdge> edges = edgeMapper.selectList(
+                Wrappers.<WorkflowEdge>lambdaQuery().eq(WorkflowEdge::getWorkflowId, workflowId));
+
+        // 3) 新建执行记录（RUNNING，沿用源输入）
+        Map<String, Object> input = parseInput(source.getInput());
+        WorkflowExecution execution = new WorkflowExecution();
+        execution.setWorkflowId(workflowId);
+        execution.setStatus(NodeStatus.RUNNING.name());
+        execution.setInput(toJson(input));
+        execution.setStartedAt(LocalDateTime.now());
+        executionMapper.insert(execution);
+        Long executionId = execution.getId();
+
+        String traceId = TraceContext.generateForExecution(executionId);
+        WorkflowExecution tracePatch = new WorkflowExecution();
+        tracePatch.setId(executionId);
+        tracePatch.setTraceId(traceId);
+        executionMapper.updateById(tracePatch);
+        execution.setTraceId(traceId);
+
+        // 4) 为每节点预建 PENDING 明细，并把 SUCCESS 节点输出预填进新上下文
+        ExecutionContext ctx = new ExecutionContext(input == null ? Map.of() : input);
+        Map<String, Long> nodeExecIds = new HashMap<>(nodes.size());
+        Map<String, Integer> retryById = new HashMap<>();
+        for (WorkflowNode node : nodes) {
+            String key = node.getNodeKey();
+            // 找到该节点在源执行里的明细（可能没有，例如条件分支跳过/未跑到）
+            NodeExecution srcDetail = null;
+            for (NodeExecution d : details) {
+                if (key.equals(d.getNodeKey())) {
+                    srcDetail = d;
+                    break;
+                }
+            }
+            int retryCount = srcDetail != null && srcDetail.getRetryCount() != null
+                    ? srcDetail.getRetryCount() : 0;
+            // retry 模式：目标节点 retryCount +1，且不预填（要真跑）
+            boolean isRetryTarget = key.equals(retryNodeKey);
+            if (isRetryTarget) {
+                retryCount = retryCount + 1;
+            }
+            retryById.put(key, retryCount);
+
+            NodeExecution record = new NodeExecution();
+            record.setExecutionId(executionId);
+            record.setNodeId(node.getId());
+            record.setNodeKey(key);
+            record.setNodeType(node.getNodeType());
+            record.setStatus(NodeStatus.PENDING.name());
+            record.setRetryCount(retryCount);
+            nodeExecutionMapper.insert(record);
+            nodeExecIds.put(key, record.getId());
+
+            // 预填：源节点是 SUCCESS，且不是本次要重试的目标节点 → 直接把旧输出塞进上下文，复用不重跑
+            if (!isRetryTarget
+                    && srcDetail != null
+                    && NodeStatus.SUCCESS.name().equals(srcDetail.getStatus())) {
+                String out = srcDetail.getOutput();
+                // 落库时 output 是 JSON 字符串；NodeResult.output() 存的是原始业务串。
+                // 这里尽量还原成「原始串」：能解析成 JSON 标量就取字面值，否则原样用。
+                String outputText = unwrapJsonScalar(out);
+                ctx.putOutput(key, NodeResult.success(outputText, 0L));
+            }
+        }
+
+        // 5) 异步起跑（复用 runAsync）
+        RecordingListener recording = new RecordingListener(nodeExecIds);
+        EventPublishingListener listener = new EventPublishingListener(recording, executionId, nodes, hub);
+        runningContexts.put(executionId, ctx);
+
+        final String traceIdForAsync = execution.getTraceId();
+        schedulerPool.submit(() -> {
+            TraceContext.set(traceIdForAsync);
+            try {
+                runAsync(execution, nodes, edges, ctx, listener, recording);
+            } finally {
+                TraceContext.clear();
+            }
+        });
+
+        log.info("断点续跑已提交后台：sourceExecutionId={}, newExecutionId={}, retryNode={}",
+                sourceExecutionId, executionId, retryNodeKey);
+        return executionId;
+    }
+
+    /**
+     * 把源执行 input 的 JSON 字符串还原成 Map（失败则返回空 Map，续跑仍按全局输入可用）。
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> parseInput(String json) {
+        if (json == null || json.isBlank()) {
+            return new HashMap<>();
+        }
+        try {
+            Object parsed = objectMapper.readValue(json, Map.class);
+            return parsed instanceof Map ? (Map<String, Object>) parsed : new HashMap<>();
+        } catch (Exception e) {
+            log.warn("续跑解析源输入失败，按空输入处理：{}", e.getMessage());
+            return new HashMap<>();
+        }
+    }
+
+    /**
+     * node_executions.output 落库时是 JSON 串（toJsonColumn 保证）。
+     * 这里把「JSON 标量」还原成原始字符串供复用：字符串去掉引号，null 还原空串，对象/数组保留 JSON。
+     */
+    private String unwrapJsonScalar(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.startsWith("\"") && trimmed.endsWith("\"") && trimmed.length() >= 2) {
+            try {
+                return objectMapper.readValue(trimmed, String.class);
+            } catch (Exception e) {
+                return raw;
+            }
+        }
+        if ("null".equals(trimmed)) {
+            return "";
+        }
+        return raw;
+    }
+
     @Override
     public List<WorkflowExecution> listExecutions(Long workflowId, int page, int size) {
         // MP 分页需要 Page 对象；这里直接用它自带的分页插件（MybatisPlusConfig 已注册拦截器）。

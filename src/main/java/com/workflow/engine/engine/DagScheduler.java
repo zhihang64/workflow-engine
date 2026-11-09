@@ -434,6 +434,21 @@ public class DagScheduler {
     private void runNode(WorkflowNode node, ExecutionContext ctx,ExecutionListener listener) {
         String nodeKey = node.getNodeKey();
 
+        // ===== 第 0 步：断点续跑 —— 已预填输出的节点直接复用、不重执行 =====
+        // rerun/retry 时，service 层会把「历史执行里已 SUCCESS 的节点输出」预先 putOutput 进 ctx。
+        // 这里进方法先查：只要 ctx 里已有该 nodeKey 的输出，就说明「这次不必真的跑它」——
+        // 直接走一遍状态机 PENDING→RUNNING→SUCCESS 与通知，跳过 executor.execute()，实现只重跑后半段。
+        // 未预填输出的节点（失败的、被取消的）在 ctx 里查不到，照常往下走真正的执行逻辑。
+        NodeResult reused = ctx.getOutput(nodeKey);
+        if (reused != null) {
+            ExecutionStateMachine.transfer(NodeStatus.PENDING, NodeStatus.RUNNING);
+            notifyNodeStart(listener, nodeKey);
+            ExecutionStateMachine.transfer(NodeStatus.RUNNING, NodeStatus.SUCCESS);
+            notifyNodeFinish(listener, nodeKey, NodeStatus.SUCCESS, reused.output(), null);
+            log.debug("断点续跑：节点 [{}] 复用已有输出，跳过重新执行", nodeKey);
+            return;
+        }
+
         // ===== 第 1 步：节点类型字符串 → 枚举 =====
         // 实体里存的是 String（对应数据库 VARCHAR），到这里才转枚举。
         // 好处：库里若存在不认识的类型（脏数据），异常就在这一行抛出，位置指向明确。
