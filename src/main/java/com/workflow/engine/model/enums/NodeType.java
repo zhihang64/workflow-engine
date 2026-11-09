@@ -55,7 +55,19 @@ public enum NodeType {
      * 只让选中端口（{@code source_port ∈ {true, false}}）的出边继续走，
      * 另一侧分支及其后裔统一标 SKIPPED（LLD §3.1）。
      */
-    CONDITION;
+    CONDITION,
+
+    /**
+     * Agent 节点（V1.1-D5-6）：在 DAG 内部跑一个 ReAct 循环，可自主调用工具（工具白名单见 config）。
+     *
+     * <p>config 建议字段：{@code goal}（任务目标）/ {@code model} / {@code temperature} /
+     * {@code allowedTools}（工具名数组，空表示不限制）。
+     *
+     * <p><b>这是本引擎的差异化卖点</b>：Dify/n8n 把 Agent 和 Workflow 割裂，而本引擎里
+     * Agent 只是 DAG 的一个普通节点 —— 它与落库/SSE/乐观锁/条件路由/回放这些既有能力天然兼容，
+     * 因为 {@code AgentExecutor} 走的就是 {@code NodeExecutor} 这条统一接缝。
+     */
+    AGENT;
 
     /**
      * 本类型是否需要在 {@code workflow_nodes.config} 里提供配置。

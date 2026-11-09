@@ -17,6 +17,7 @@ import { executionApi, subscribeExecutionEvents } from '@/api/executions'
 import { workflowApi } from '@/api/workflows'
 import { ApiError } from '@/api/client'
 import type {
+  AgentStepEvent,
   ExecutionReplay,
   ExecutionStatus,
   NodeExecution,
@@ -25,6 +26,7 @@ import type {
 } from '@/types/models'
 import ExecutionTimeline from '@/components/ExecutionTimeline.vue'
 import ExecutionReplayView from '@/components/ExecutionReplay.vue'
+import AgentChatView from '@/components/AgentChatView.vue'
 import { STATUS_COLOR, STATUS_LABEL, formatDuration, formatTime, isTerminalStatus } from '@/utils/display'
 
 const route = useRoute()
@@ -36,11 +38,13 @@ const history = ref<WorkflowExecution[]>([])
 const current = ref<WorkflowExecution | null>(null)
 const currentNodeExecs = ref<NodeExecution[]>([])
 
-/** 当前查看的视图：'detail' 明细列表 / 'replay' 甘特回放。 */
-const viewMode = ref<'detail' | 'replay'>('detail')
+/** 当前查看的视图：'detail' 明细列表 / 'replay' 甘特回放 / 'agent' Agent 过程。 */
+const viewMode = ref<'detail' | 'replay' | 'agent'>('detail')
 /** 回放数据（选中执行后按需拉取；切到 replay 才请求，省一次往返）。 */
 const replay = ref<ExecutionReplay | null>(null)
 const replayLoading = ref(false)
+/** Agent 单步事件流（按 nodeKey 归集，SSE AGENT_STEP 到达时累积）。 */
+const agentSteps = ref<Record<string, AgentStepEvent[]>>({})
 
 const inputText = ref('{\n  "query": "用一句话介绍自己"\n}')
 const inputError = ref<string | null>(null)
@@ -117,6 +121,7 @@ async function startExecution() {
 async function selectExecution(id: number, subscribeIfRunning = false) {
   closeSse()
   replay.value = null
+  agentSteps.value = {}
   try {
     const detail = await executionApi.detail(id)
     current.value = detail.execution
@@ -148,8 +153,8 @@ async function loadReplay(id: number) {
   }
 }
 
-/** 切换 明细 / 回放：首次进回放且还没数据时拉一次。 */
-async function switchMode(mode: 'detail' | 'replay') {
+/** 切换 明细 / 回放 / Agent：首次进对应视图且还没数据时拉一次。 */
+async function switchMode(mode: 'detail' | 'replay' | 'agent') {
   viewMode.value = mode
   if (mode === 'replay' && current.value && !replay.value) {
     await loadReplay(current.value.id)
@@ -213,6 +218,11 @@ function subscribe(id: number) {
     },
     onError: () => {
       // EventSource 会自带重连；若执行已终态，onExecutionStatus 已关闭，无需处理
+    },
+    onAgentStep: (ev) => {
+      // Agent 单步过程：按 nodeKey 归集，累积成该节点的思考/行动/观察流
+      const bucket = agentSteps.value[ev.nodeKey] ?? (agentSteps.value[ev.nodeKey] = [])
+      bucket.push(ev)
     },
   })
 }
@@ -346,15 +356,29 @@ function pretty(raw: string | null): string {
                 <div class="segmented">
                   <button :class="{ on: viewMode === 'detail' }" @click="switchMode('detail')">明细</button>
                   <button :class="{ on: viewMode === 'replay' }" @click="switchMode('replay')">回放</button>
+                  <button :class="{ on: viewMode === 'agent' }" @click="switchMode('agent')">Agent</button>
                 </div>
               </div>
               <div v-if="viewMode === 'detail'">
                 <ExecutionTimeline :nodes="currentNodeExecs" />
               </div>
-              <div v-else>
+              <div v-else-if="viewMode === 'replay'">
                 <div v-if="replayLoading" class="empty">回放加载中…</div>
                 <ExecutionReplayView v-else-if="replay" :replay="replay" />
                 <div v-else class="empty">暂无回放数据</div>
+              </div>
+              <div v-else>
+                <template v-if="Object.keys(agentSteps).length > 0">
+                  <div
+                    v-for="(steps, nodeKey) in agentSteps"
+                    :key="nodeKey"
+                    class="agent-block"
+                  >
+                    <div class="agent-block-title">节点 {{ nodeKey }}</div>
+                    <AgentChatView :steps="steps" />
+                  </div>
+                </template>
+                <div v-else class="empty">暂无 Agent 步骤（该执行没有 Agent 节点，或事件未记录）</div>
               </div>
             </div>
 
@@ -530,11 +554,23 @@ function pretty(raw: string | null): string {
   align-items: center;
   margin-bottom: var(--sp-3);
 }
-.segmented {
-  display: inline-flex;
+.segmented {  display: inline-flex;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
+}
+.agent-block {
+  margin-bottom: var(--sp-4);
+}
+.agent-block:last-child {
+  margin-bottom: 0;
+}
+.agent-block-title {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: var(--sp-2);
+  font-family: var(--font-mono);
 }
 .segmented button {
   font-family: inherit;

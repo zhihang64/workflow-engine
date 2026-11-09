@@ -147,7 +147,7 @@ public class ExecutionServiceImpl implements ExecutionService {
         // 之后所有事（LLM 调用、落库、发事件）都在 workflow-scheduler-N 线程里发生。
         RecordingListener recording = new RecordingListener(nodeExecIds);
         EventPublishingListener listener = new EventPublishingListener(recording, executionId, nodes, hub);
-        ExecutionContext ctx = new ExecutionContext(input == null ? Map.of() : input);
+        ExecutionContext ctx = new ExecutionContext(input == null ? Map.of() : input, executionId);
 
         runningContexts.put(executionId,ctx);
 
@@ -425,7 +425,7 @@ public class ExecutionServiceImpl implements ExecutionService {
         execution.setTraceId(traceId);
 
         // 4) 为每节点预建 PENDING 明细，并把 SUCCESS 节点输出预填进新上下文
-        ExecutionContext ctx = new ExecutionContext(input == null ? Map.of() : input);
+        ExecutionContext ctx = new ExecutionContext(input == null ? Map.of() : input, executionId);
         Map<String, Long> nodeExecIds = new HashMap<>(nodes.size());
         Map<String, Integer> retryById = new HashMap<>();
         for (WorkflowNode node : nodes) {

@@ -6,7 +6,7 @@
  */
 
 /** 节点类型（与后端 NodeType 枚举一致） */
-export type NodeType = 'START' | 'END' | 'LLM' | 'HTTP' | 'CONDITION'
+export type NodeType = 'START' | 'END' | 'LLM' | 'HTTP' | 'CONDITION' | 'AGENT'
 
 /** 节点状态（与后端 NodeStatus 枚举一致） */
 export type NodeStatus =
@@ -167,5 +167,22 @@ export interface ExecutionStatusEvent {
   status: ExecutionStatus
   errorNode: string | null
   errorMessage: string | null
+  timestamp: number
+}
+
+/**
+ * Agent 单步事件负载（对应后端 AgentStepEvent，SSE 事件名 AGENT_STEP）。
+ * phase 标识这一步是思考/行动/观察/最终答案中的哪一种，前端据此渲染不同气泡。
+ */
+export interface AgentStepEvent {
+  executionId: number
+  nodeKey: string
+  step: number
+  phase: 'THOUGHT' | 'ACTION' | 'OBSERVATION' | 'FINAL'
+  thought: string | null
+  action: string | null
+  actionArgs: string | null
+  observation: string | null
+  finalAnswer: string | null
   timestamp: number
 }

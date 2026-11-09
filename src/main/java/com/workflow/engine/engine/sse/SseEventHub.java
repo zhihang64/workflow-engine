@@ -39,6 +39,23 @@ public class SseEventHub {
     }
 
 
+    /**
+     * 广播一条 Agent 单步事件（ReAct 的 Thought/Action/Observation/FinalAnswer）。
+     *
+     * <p><b>为什么单独开一个方法而不是复用 {@link #broadcastNodeStatus}</b>：
+     * 事件名不同（{@code AGENT_STEP} vs {@code NODE_STATUS}），前端靠事件名分派渲染逻辑。
+     * 单步事件是「过程流」，节点状态是「节点生命周期」，语义不同就不该挤同一个通道。
+     *
+     * <p>注意：本方法<b>不</b>调用 {@code complete} —— Agent 单步只是过程中的小事件，
+     * 只有整个执行到终态（{@link #broadcastExecutionStatus}）才关流。
+     *
+     * @param event Agent 步骤事件
+     */
+    public void broadcastAgentStep(com.workflow.engine.engine.event.AgentStepEvent event){
+        broadcast(event.executionId(),"AGENT_STEP",event);
+    }
+
+
     public void broadcastExecutionStatus(ExecutionStatusEvent event){
         broadcast(event.executionId(),"EXECUTION_STATUS",event);
         complete(event.executionId());

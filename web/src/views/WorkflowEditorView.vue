@@ -128,13 +128,19 @@ function addNodeAt(type: NodeType, position: { x: number; y: number }) {
 }
 
 function defaultName(type: NodeType): string {
-  return { START: '开始', END: '结束', LLM: '大模型调用', HTTP: 'HTTP 请求', CONDITION: '条件判断' }[type]
+  return { START: '开始', END: '结束', LLM: '大模型调用', HTTP: 'HTTP 请求', CONDITION: '条件判断', AGENT: 'Agent 智能体' }[type]
 }
 function defaultConfig(type: NodeType): string {
   if (type === 'LLM')
     return JSON.stringify({ model: 'deepseek-chat', promptTemplate: '{{query}}' }, null, 2)
   if (type === 'HTTP') return JSON.stringify({ method: 'GET', url: '' }, null, 2)
   if (type === 'CONDITION') return '"true"'
+  if (type === 'AGENT')
+    return JSON.stringify(
+      { goal: '{{query}}', model: 'deepseek-chat', temperature: 0.3, allowedTools: ['calculator', 'current_time', 'http_fetch'] },
+      null,
+      2,
+    )
   return ''
 }
 

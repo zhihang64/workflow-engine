@@ -40,6 +40,9 @@ public class ExecutionContext {
     /** 本次工作流的全局输入（触发执行时传入的参数），构建后不再改动。 */
     private final Map<String, Object> globalInput;
 
+    /** 本次执行的主键，可为 null；AGENT 等需要推送执行级事件的节点会读取它。 */
+    private final Long executionId;
+
     /**
      * 各节点产出：nodeKey → NodeResult。
      *
@@ -53,12 +56,27 @@ public class ExecutionContext {
      * @param globalInput 全局输入，允许为 null（视为空）
      */
     public ExecutionContext(Map<String, Object> globalInput) {
+        this(globalInput, null);
+    }
+
+    /**
+     * @param globalInput 全局输入，允许为 null（视为空）
+     * @param executionId 本次执行的主键，可为 null（单测/手工调度场景）；
+     *                    供需要感知「自己在哪次执行里」的节点类型（如 AGENT 推 SSE）取用。
+     */
+    public ExecutionContext(Map<String, Object> globalInput, Long executionId) {
         // 防御性拷贝 + 转不可变：调用方事后改自己那张 map，不会影响本次执行的结果。
         // 这里没用 Map.copyOf()，因为它不允许 null 值（会直接 NPE），而用户输入里出现 null 值很常见。
         // 用 LinkedHashMap 包一层还能保持插入顺序，日志与调试输出更好读。
         this.globalInput = globalInput == null
                 ? Map.of()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(globalInput));
+        this.executionId = executionId;
+    }
+
+    /** @return 本次执行的主键；未绑定时返回 null */
+    public Long getExecutionId() {
+        return executionId;
     }
 
     /**

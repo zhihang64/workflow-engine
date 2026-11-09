@@ -484,6 +484,14 @@ public class DagScheduler {
             //（LLM 取 promptTemplate，HTTP 取 bodyTemplate，见 LLD §2.4）。
             String input = ctx.render(node.getConfig());
 
+            // AGENT 节点需要知道自己身处哪次执行、哪个节点，才能把 ReAct 单步过程推成
+            // SSE AGENT_STEP 事件。NodeExecutor.execute 只收到一个字符串，拿不到执行上下文，
+            // 所以这里在渲染后的 config 里补两个「内部定位字段」_executionId / _nodeKey。
+            // 没有绑定 executionId（单测/手工调度）时跳过，Agent 仍能正常执行，只是不推 SSE。
+            if (type == NodeType.AGENT && ctx.getExecutionId() != null) {
+                input = injectAgentLocator(input, ctx.getExecutionId(), nodeKey);
+            }
+
             NodeResult result = executor.execute(input);
 
             // 执行器返回失败结果（而非抛异常）时，统一在这里转成异常。
@@ -521,6 +529,52 @@ public class DagScheduler {
 
             throw new NodeExecutionException(nodeKey, e.getMessage(), e);
         }
+    }
+
+    /**
+     * 给 AGENT 节点的 config 注入两个内部定位字段：{@code _executionId} 与 {@code _nodeKey}。
+     *
+     * <p>为什么用「字符串拼接」而不是 ObjectMapper：这里只需在一个 JSON 对象里加两个标量字段，
+     * 而 DagScheduler 是全图调度器，不该为这点小事引入对 Jackson 的依赖。
+     * 做法：若 config 是 {@code {...}} 形态（trim 后首尾是花括号），把两个字段塞到第一个 {@code {}}
+     * 后；否则（非对象 / 空串）包成一个新对象，goal 放在 {@code _rawConfig} 里兜底，
+     * 保证 AgentExecutor 仍能 readsTree 解析。
+     *
+     * <p>渲染后的 config 里可能含用户填的 goal 文本，其中若带引号/换行，直接拼会破坏 JSON——
+     * 所以对 nodeKey 做最小转义（nodeKey 由系统生成，通常是安全标识符），executionId 是数字无需转义。
+     */
+    private String injectAgentLocator(String renderedConfig, Long executionId, String nodeKey) {
+        String extra = ",\"_executionId\":" + executionId
+                + ",\"_nodeKey\":\"" + escapeJsonString(nodeKey) + "\"";
+        String trimmed = renderedConfig == null ? "" : renderedConfig.trim();
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            // 在最后一个 } 之前插入两个字段；空对象 {} 时去掉多余的逗号
+            int insertAt = trimmed.lastIndexOf('}');
+            String head = trimmed.substring(0, insertAt);
+            if (head.trim().equals("{")) {
+                return "{" + extra.substring(1) + "}";  // {} → {"_executionId":..,"_nodeKey":..}
+            }
+            return head + extra + "}";
+        }
+        // 非 JSON 对象：整体包一层，原文放入 _rawConfig 兜底
+        return "{\"_rawConfig\":\"" + escapeJsonString(trimmed) + "\"" + extra + "}";
+    }
+
+    /** 最小 JSON 字符串转义：仅处理引号、反斜杠与常见控制字符。 */
+    private String escapeJsonString(String s) {
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     /**

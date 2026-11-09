@@ -1,5 +1,6 @@
 import { http } from './client'
 import type {
+  AgentStepEvent,
   ExecutionDetail,
   ExecutionReplay,
   ExecutionStatusEvent,
@@ -52,6 +53,7 @@ export function subscribeExecutionEvents(
   handlers: {
     onNodeStatus: (e: NodeStatusEvent) => void
     onExecutionStatus: (e: ExecutionStatusEvent) => void
+    onAgentStep?: (e: AgentStepEvent) => void
     onError?: (err: Event) => void
   },
 ): { close: () => void } {
@@ -71,9 +73,17 @@ export function subscribeExecutionEvents(
       /* 同上 */
     }
   }
+  const agentListener = (ev: MessageEvent) => {
+    try {
+      handlers.onAgentStep?.(JSON.parse(ev.data) as AgentStepEvent)
+    } catch {
+      /* 同上 */
+    }
+  }
 
   es.addEventListener('NODE_STATUS', nodeListener)
   es.addEventListener('EXECUTION_STATUS', execListener)
+  es.addEventListener('AGENT_STEP', agentListener)
   es.onerror = (err) => {
     handlers.onError?.(err)
   }
@@ -82,6 +92,7 @@ export function subscribeExecutionEvents(
     close: () => {
       es.removeEventListener('NODE_STATUS', nodeListener)
       es.removeEventListener('EXECUTION_STATUS', execListener)
+      es.removeEventListener('AGENT_STEP', agentListener)
       es.close()
     },
   }
