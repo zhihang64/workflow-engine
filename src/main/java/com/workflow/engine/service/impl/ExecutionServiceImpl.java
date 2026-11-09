@@ -8,7 +8,10 @@ import com.workflow.engine.engine.ExecutionListener;
 import com.workflow.engine.engine.event.ExecutionStatusEvent;
 import com.workflow.engine.engine.event.NodeStatusEvent;
 import com.workflow.engine.mapper.*;
+import com.workflow.engine.controller.WorkflowNotFoundException;
 import com.workflow.engine.model.NodeResult;
+import com.workflow.engine.model.dto.ExecutionReplayVO;
+import com.workflow.engine.model.dto.ReplayNodeVO;
 import com.workflow.engine.model.entity.*;
 import com.workflow.engine.model.enums.NodeStatus;
 import com.workflow.engine.model.enums.NodeType;
@@ -209,6 +212,106 @@ public class ExecutionServiceImpl implements ExecutionService {
     @Override
     public WorkflowExecution getExecution(Long executionId) {
         return executionId == null ? null : executionMapper.selectById(executionId);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p><b>实现要点（D2 · 零改引擎 / 不加表）</b>：
+     * <ol>
+     *   <li>先取执行主记录；查不到抛 404/1003。</li>
+     *   <li>取该次全部 node_executions，按 {@code started_at} 升序、无时间戳的按 id 兜底 —— 这就是真实时序。</li>
+     *   <li>依赖边：一次查出该工作流的全部边，用 workflow_nodes 把 source/target 的 id 映射成 nodeKey，
+     *       再按 targetKey 归组到每个节点的 dependsOn。</li>
+     *   <li>offsetMs = 节点 startedAt − 执行 startedAt，供前端横向定位。</li>
+     * </ol>
+     * 全程只读，不重跑、不改库。
+     */
+    @Override
+    public ExecutionReplayVO replay(Long executionId) {
+        if (executionId == null) {
+            throw new IllegalArgumentException("executionId 不能为空");
+        }
+        WorkflowExecution exec = executionMapper.selectById(executionId);
+        if (exec == null) {
+            throw new WorkflowNotFoundException("执行不存在：" + executionId);
+        }
+
+        // 1) 取该次执行的全部节点明细（真实一跑一批）
+        List<NodeExecution> details = nodeExecutionMapper.selectList(
+                Wrappers.<NodeExecution>lambdaQuery()
+                        .eq(NodeExecution::getExecutionId, executionId));
+
+        // 2) 按真实先后排序：有 startedAt 的按时间，没有的（如 SKIPPED）排到末尾，再按 id 稳定兜底
+        details.sort((a, b) -> {
+            LocalDateTime sa = a.getStartedAt();
+            LocalDateTime sb = b.getStartedAt();
+            if (sa != null && sb != null) {
+                int c = sa.compareTo(sb);
+                if (c != 0) {
+                    return c;
+                }
+            } else if (sa != null) {
+                return -1;
+            } else if (sb != null) {
+                return 1;
+            }
+            return Long.compare(a.getId() == null ? 0 : a.getId(), b.getId() == null ? 0 : b.getId());
+        });
+
+        // 3) 依赖边：查该工作流全部边 + 全部节点，把 id → nodeKey 建映射，再按 targetKey 归组
+        Map<Long, String> nodeIdToKey = new java.util.HashMap<>();
+        for (WorkflowNode n : nodeMapper.selectList(
+                Wrappers.<WorkflowNode>lambdaQuery().eq(WorkflowNode::getWorkflowId, exec.getWorkflowId()))) {
+            nodeIdToKey.put(n.getId(), n.getNodeKey());
+        }
+        Map<String, List<String>> targetKeyToSources = new java.util.HashMap<>();
+        for (WorkflowEdge e : edgeMapper.selectList(
+                Wrappers.<WorkflowEdge>lambdaQuery().eq(WorkflowEdge::getWorkflowId, exec.getWorkflowId()))) {
+            String srcKey = nodeIdToKey.get(e.getSourceNodeId());
+            String tgtKey = nodeIdToKey.get(e.getTargetNodeId());
+            if (srcKey != null && tgtKey != null) {
+                targetKeyToSources.computeIfAbsent(tgtKey, k -> new java.util.ArrayList<>()).add(srcKey);
+            }
+        }
+
+        // 4) 组装节点时间轴
+        LocalDateTime execStart = exec.getStartedAt();
+        List<ReplayNodeVO> nodeVOs = new java.util.ArrayList<>(details.size());
+        for (NodeExecution d : details) {
+            ReplayNodeVO vo = new ReplayNodeVO();
+            vo.setNodeKey(d.getNodeKey());
+            vo.setNodeType(d.getNodeType());
+            vo.setStatus(d.getStatus());
+            vo.setInput(d.getInput());
+            vo.setOutput(d.getOutput());
+            vo.setErrorMessage(d.getErrorMessage());
+            vo.setRetryCount(d.getRetryCount());
+            vo.setStartedAt(d.getStartedAt());
+            vo.setFinishedAt(d.getFinishedAt());
+            vo.setDurationMs(d.getDurationMs());
+            if (d.getStartedAt() != null && execStart != null) {
+                vo.setOffsetMs(java.time.Duration.between(execStart, d.getStartedAt()).toMillis());
+            }
+            vo.setDependsOn(targetKeyToSources.getOrDefault(d.getNodeKey(),
+                    java.util.Collections.emptyList()));
+            nodeVOs.add(vo);
+        }
+
+        // 5) 顶层执行信息
+        ExecutionReplayVO replay = new ExecutionReplayVO();
+        replay.setExecutionId(exec.getId());
+        replay.setWorkflowId(exec.getWorkflowId());
+        replay.setStatus(exec.getStatus());
+        replay.setInput(exec.getInput());
+        replay.setOutput(exec.getOutput());
+        replay.setErrorMessage(exec.getErrorMessage());
+        replay.setStartedAt(exec.getStartedAt());
+        replay.setFinishedAt(exec.getFinishedAt());
+        replay.setDurationMs(exec.getDurationMs());
+        replay.setTraceId(exec.getTraceId());
+        replay.setNodes(nodeVOs);
+        return replay;
     }
 
     @Override

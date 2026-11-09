@@ -1,6 +1,7 @@
 import { http } from './client'
 import type {
   ExecutionDetail,
+  ExecutionReplay,
   ExecutionStatusEvent,
   NodeStatusEvent,
   StartExecutionRequest,
@@ -18,6 +19,12 @@ export const executionApi = {
 
   /** 详情：GET /api/executions/{id} → { execution, nodes } */
   detail: (id: number) => http.get<ExecutionDetail>(`/api/executions/${id}`),
+
+  /**
+   * 回放：GET /api/executions/{id}/replay → ExecutionReplay。
+   * 与 detail 的区别：节点按真实开始时间排序，并带 offsetMs（相对偏移）+ dependsOn（上游依赖）。
+   */
+  replay: (id: number) => http.get<ExecutionReplay>(`/api/executions/${id}/replay`),
 
   /** 历史：GET /api/executions?workflowId=&page=&size= （按 startedAt 倒序） */
   history: (workflowId: number, page = 1, size = 20) =>

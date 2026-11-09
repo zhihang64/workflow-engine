@@ -17,12 +17,14 @@ import { executionApi, subscribeExecutionEvents } from '@/api/executions'
 import { workflowApi } from '@/api/workflows'
 import { ApiError } from '@/api/client'
 import type {
+  ExecutionReplay,
   ExecutionStatus,
   NodeExecution,
   WorkflowExecution,
   WorkflowDefinition,
 } from '@/types/models'
 import ExecutionTimeline from '@/components/ExecutionTimeline.vue'
+import ExecutionReplayView from '@/components/ExecutionReplay.vue'
 import { STATUS_COLOR, STATUS_LABEL, formatDuration, formatTime, isTerminalStatus } from '@/utils/display'
 
 const route = useRoute()
@@ -33,6 +35,12 @@ const workflow = ref<WorkflowDefinition | null>(null)
 const history = ref<WorkflowExecution[]>([])
 const current = ref<WorkflowExecution | null>(null)
 const currentNodeExecs = ref<NodeExecution[]>([])
+
+/** 当前查看的视图：'detail' 明细列表 / 'replay' 甘特回放。 */
+const viewMode = ref<'detail' | 'replay'>('detail')
+/** 回放数据（选中执行后按需拉取；切到 replay 才请求，省一次往返）。 */
+const replay = ref<ExecutionReplay | null>(null)
+const replayLoading = ref(false)
 
 const inputText = ref('{\n  "query": "用一句话介绍自己"\n}')
 const inputError = ref<string | null>(null)
@@ -108,10 +116,16 @@ async function startExecution() {
 /* ---------- 选中并订阅某个执行 ---------- */
 async function selectExecution(id: number, subscribeIfRunning = false) {
   closeSse()
+  replay.value = null
   try {
     const detail = await executionApi.detail(id)
     current.value = detail.execution
     currentNodeExecs.value = detail.nodes
+
+    // 若当前正停在回放视图，选中新执行后立即补拉它的回放
+    if (viewMode.value === 'replay') {
+      await loadReplay(id)
+    }
 
     const running = detail.execution.status === 'RUNNING' || detail.execution.status === 'PENDING'
     if (running || subscribeIfRunning) {
@@ -119,6 +133,26 @@ async function selectExecution(id: number, subscribeIfRunning = false) {
     }
   } catch (e) {
     flash('err', (e as ApiError).message)
+  }
+}
+
+/* ---------- 回放 ---------- */
+async function loadReplay(id: number) {
+  replayLoading.value = true
+  try {
+    replay.value = await executionApi.replay(id)
+  } catch (e) {
+    flash('err', (e as ApiError).message)
+  } finally {
+    replayLoading.value = false
+  }
+}
+
+/** 切换 明细 / 回放：首次进回放且还没数据时拉一次。 */
+async function switchMode(mode: 'detail' | 'replay') {
+  viewMode.value = mode
+  if (mode === 'replay' && current.value && !replay.value) {
+    await loadReplay(current.value.id)
   }
 }
 
@@ -171,6 +205,10 @@ function subscribe(id: number) {
           /* 忽略：至少已有终态事件的信息 */
         }
         await loadHistory()
+        // 已是终态，回放数据完整了；若正停在回放视图就重拉一次
+        if (viewMode.value === 'replay') {
+          await loadReplay(id)
+        }
       }
     },
     onError: () => {
@@ -303,8 +341,21 @@ function pretty(raw: string | null): string {
 
           <div class="detail-grid">
             <div class="card block">
-              <div class="panel-title">节点执行</div>
-              <ExecutionTimeline :nodes="currentNodeExecs" />
+              <div class="block-head">
+                <div class="panel-title" style="margin-bottom: 0">节点执行</div>
+                <div class="segmented">
+                  <button :class="{ on: viewMode === 'detail' }" @click="switchMode('detail')">明细</button>
+                  <button :class="{ on: viewMode === 'replay' }" @click="switchMode('replay')">回放</button>
+                </div>
+              </div>
+              <div v-if="viewMode === 'detail'">
+                <ExecutionTimeline :nodes="currentNodeExecs" />
+              </div>
+              <div v-else>
+                <div v-if="replayLoading" class="empty">回放加载中…</div>
+                <ExecutionReplayView v-else-if="replay" :replay="replay" />
+                <div v-else class="empty">暂无回放数据</div>
+              </div>
             </div>
 
             <div class="card block">
@@ -472,6 +523,36 @@ function pretty(raw: string | null): string {
 }
 .block {
   padding: var(--sp-4);
+}
+.block-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: var(--sp-3);
+}
+.segmented {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.segmented button {
+  font-family: inherit;
+  font-size: var(--fs-xs);
+  padding: 4px 12px;
+  background: transparent;
+  color: var(--text-secondary);
+  border: none;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.segmented button + button {
+  border-left: 1px solid var(--border);
+}
+.segmented button.on {
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-weight: 600;
 }
 .io {
   display: flex;

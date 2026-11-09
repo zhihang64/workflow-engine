@@ -105,6 +105,41 @@ export interface ExecutionDetail {
   nodes: NodeExecution[]
 }
 
+/* ---------- 回放视图（对应后端 ExecutionReplayVO / ReplayNodeVO，V1.1 · D2） ---------- */
+
+/** 回放中的单个节点：按时序 + 依赖重组后的一张卡（比 NodeExecution 多 offsetMs / dependsOn）。 */
+export interface ReplayNode {
+  nodeKey: string
+  nodeType: NodeType
+  status: NodeStatus
+  input: string | null
+  output: string | null
+  errorMessage: string | null
+  retryCount: number
+  startedAt: string | null
+  finishedAt: string | null
+  durationMs: number | null
+  /** 相对整次执行起点的毫秒偏移，前端时间轴横向定位用 */
+  offsetMs: number | null
+  /** 上游依赖的节点 key 列表（来自 workflow_edges） */
+  dependsOn: string[]
+}
+
+/** 回放响应（GET /api/executions/{id}/replay） */
+export interface ExecutionReplay {
+  executionId: number
+  workflowId: number
+  status: ExecutionStatus
+  input: string | null
+  output: string | null
+  errorMessage: string | null
+  startedAt: string | null
+  finishedAt: string | null
+  durationMs: number | null
+  traceId: string | null
+  nodes: ReplayNode[]
+}
+
 /** 触发执行的请求体（POST /api/executions） */
 export interface StartExecutionRequest {
   workflowId: number

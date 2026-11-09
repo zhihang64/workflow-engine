@@ -64,6 +64,18 @@ public class ExecutionController {
         return hub.subscribe(id,0L);
     }
 
+    /**
+     * 执行链路回放（V1.1 · D2）：把一次执行的每个节点按时序 + 依赖关系重组为时间轴。
+     *
+     * <p>与 {@link #details(long)} 的区别：details 是「原始明细表按 id 排」，回放是「按真实
+     * 开始时间排 + 算出相对偏移 offsetMs + 补出 dependsOn 上游依赖」，前端据此直接画甘特式时间轴。
+     * 数据全部来自 node_executions / workflow_edges，不重跑、不改库。
+     */
+    @GetMapping("/{id}/replay")
+    public com.workflow.engine.model.dto.ExecutionReplayVO replay(@PathVariable long id){
+        return executionService.replay(id);
+    }
+
     public record StartRequest(Long workflowId,Map<String,Object> input){}
 
     @PostMapping("/{id}/cancel")
